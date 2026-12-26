@@ -1,0 +1,64 @@
+/* The sync controls are limited to the optional Pages client. */
+.lan-enabled [data-action="import-json"],.lan-enabled #importFile,.lan-enabled .data-danger{display:none!important}
+.lan-panel,.lan-dialog{font:inherit;color:var(--ink);overflow-wrap:anywhere}
+.lan-panel{background:#fff;border:1px solid var(--line);border-radius:17px;padding:20px 23px;margin-bottom:18px}
+.lan-lead,.lan-mark,.lan-actions,#lan-state,.lan-dialog header,.lan-dialog footer{display:flex;align-items:center;gap:12px}
+.lan-lead{flex-wrap:wrap}
+.lan-lead>div{flex:auto;min-width:0}
+.lan-lead h2,.lan-dialog h2{font-size:18px;line-height:1.5;margin:0;color:var(--ink)}
+.lan-panel p,.lan-dialog p{font-size:14px;color:var(--ink-soft);margin:12px 0 0;line-height:1.72}
+.lan-panel .lan-lead p{margin:1px 0 0;font-size:13px}
+.lan-mark{justify-content:center;color:#146552;background:var(--jade-soft);height:43px;width:43px;border-radius:13px}
+.lan-mark svg{width:22px;height:22px}
+.lan-lead>strong,.lan-panel summary,.lan-dialog summary,.lan-link{font-size:14px;color:var(--jade)}
+.lan-panel summary,.lan-dialog summary,.lan-link{cursor:pointer}
+.lan-panel details,.lan-actions,.lan-link{margin-top:12px}
+.lan-panel details p{font-size:13px;margin:8px 0}
+.lan-actions{flex-wrap:wrap;gap:8px}
+.lan-actions button,.lan-dialog footer button{font-weight:600;font-size:14px;padding:10px 14px;border-radius:10px;min-height:44px}
+.lan-actions button{background:var(--jade-soft);color:var(--jade)}
+.lan-actions button[data-lan=leave]{color:#90371f;background:#faeee9}
+.lan-link{padding:0;text-decoration:underline;text-underline-offset:3px;min-height:28px}
+#lan-state{background:#e2f1e9;color:#205b49;font-size:13px;padding:2px 13px;margin-bottom:16px;border-radius:10px}
+#lan-state b{display:flex;align-items:center;flex-shrink:0;gap:6px}
+#lan-state b:before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor}
+#lan-state>span{line-height:1.42}
+#lan-state button{margin-left:auto;padding:5px 0;font-weight:600;color:inherit;flex-shrink:0;min-height:40px}
+#lan-state:is([data-mode="offline"],[data-mode="pause"],[data-mode="pending"],[data-mode="connecting"]){background:#e6eef5;color:#385e78}
+#lan-state:is([data-mode="error"],[data-mode="review"],[data-mode="auth"]){background:#fff0df;color:#964027}
+.lan-dialog{padding:0;max-width:min(95vw,530px);width:100%;max-height:90vh;max-height:90dvh;background:white;border:0;border-radius:18px;overscroll-behavior:contain}
+.lan-dialog::backdrop{background:#092d26a6}
+.lan-dialog header,.lan-dialog footer{background:#fff;position:sticky;z-index:1;padding:14px 22px}
+.lan-dialog header{top:0;justify-content:space-between;border-bottom:1px solid var(--line)}
+.lan-dialog header button{width:36px;height:36px;font-size:23px;line-height:30px;font-weight:400;color:var(--ink-soft);background:var(--surface-soft);border-radius:50%}
+.lan-dialog footer{bottom:0;justify-content:flex-end;border-top:1px solid var(--line);padding-bottom:max(14px,env(safe-area-inset-bottom))}
+.lan-content{padding:3px 22px 20px}
+.lan-content label{display:block;font-size:14px;font-weight:600;margin-top:16px}
+.lan-content label input:not([type=checkbox],[type=radio]){display:block;width:100%;margin-top:6px;border:1px solid #bdcfc7;border-radius:10px;min-height:46px;padding:9px 12px;font-size:16px;font-weight:400}
+.lan-content input:is([type=radio],[type=checkbox]){height:19px;width:19px;margin:0 8px 0 0;vertical-align:middle;accent-color:var(--jade)}
+.lan-content input[name=pin]:not(:placeholder-shown){letter-spacing:.18em}
+.lan-content p.lan-caution,.lan-content p.lan-error{background:#fff5e9;color:#824421;padding:10px 13px;border-radius:10px;font-size:13px}
+.lan-content p.lan-error{background:#fff0ed;color:#903223;font-weight:600}
+.lan-summary{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:15px}
+.lan-summary>div{display:grid;gap:3px;padding:12px;border-radius:10px;background:#f0f6f3}
+.lan-summary b,.lan-summary small{font-size:13px;color:var(--ink-soft)}
+.lan-summary strong{font-size:18px}
+.lan-content fieldset{padding:0;border:0;margin:18px 0 0;min-width:0}
+.lan-content legend{color:#884123;font-size:14px;font-weight:600}
+.lan-content fieldset>div{border:1px solid var(--line-strong);padding:12px;margin-top:7px;border-radius:11px}
+.lan-content fieldset>div:has(:checked){background:var(--jade-soft);border-color:var(--jade)}
+.lan-content fieldset label{margin:0;cursor:pointer}
+.lan-content fieldset span,.lan-content pre{font-size:13px;font-weight:400;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;display:block}
+.lan-dialog button:disabled{opacity:.56;cursor:wait}
+@media(max-width:600px){
+  #lan-state{padding:4px 9px;margin-bottom:12px;gap:8px;font-size:12px}
+  .lan-panel{padding:15px}
+  .lan-lead .btn{width:100%}
+  .lan-actions button{padding:9px 11px;font-size:13px}
+  .lan-dialog header,.lan-dialog footer{padding-inline:15px}
+  .lan-content{padding-inline:15px}
+  .lan-dialog footer .btn{flex:auto}
+  .lan-summary>div{padding:10px}
+  .lan-summary small{font-size:12px}
+}
+@media print{#lan-state,.lan-dialog,.lan-panel{display:none!important}}

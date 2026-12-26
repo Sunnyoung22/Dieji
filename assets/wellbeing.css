@@ -1,0 +1,159 @@
+/* Wellbeing journal, safety information and knowledge library. */
+.wb-med-alert.safety-callout { align-items: flex-start; }
+.wb-med-alert .safety-callout-copy h2 { font-size: 15px; }
+.wb-med-alert .safety-callout-copy p,
+.wb-med-alert .safety-callout-link { font-size: 13px; color: #75412f; line-height: 1.65; }
+.wb-med-alert .safety-callout-link { min-height: 44px; align-self: center; }
+
+.wb-learn { --wb-warn: #7b3926; --wb-line: #e7cfc1; }
+.wb-alert-panel { padding: 21px 24px; margin-bottom: 28px; background: #fcf2eb; border: 1px solid var(--wb-line); border-radius: var(--radius-md); color: var(--wb-warn); }
+.wb-alert-panel h2, .wb-query h2 { display: flex; align-items: center; gap: 9px; font-size: 19px; line-height: 1.4; font-weight: 650; }
+.wb-alert-panel h2 .icon { width: 22px; height: 22px; }
+.wb-emergency { font-size: 14px; line-height: 1.65; margin-top: 8px; }
+.wb-alert-grid { display: grid; grid-template-columns: 1.55fr 1fr 1fr; margin-top: 16px; border-top: 1px solid var(--wb-line); padding-top: 14px; }
+.wb-alert-grid > div { padding-right: 20px; }
+.wb-alert-grid > div + div { padding-left: 20px; border-left: 1px solid var(--wb-line); }
+.wb-alert-grid > div:last-child { padding-right: 0; }
+.wb-alert-grid h3 { font-size: 14px; font-weight: 650; }
+.wb-alert-grid p { margin-top: 5px; color: #704f41; line-height: 1.75; font-size: 13px; }
+.wb-query, .wb-history-top, .wb-date-bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.wb-query .knowledge-count { font-size: 13px; color: var(--muted-dark); font-weight: 400; }
+.wb-search { display: flex; width: min(340px, 50%); align-items: center; gap: 10px; padding: 0 14px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
+.wb-search .icon { color: var(--muted-dark); width: 18px; height: 18px; }
+.wb-search input { width: 100%; border: 0; background: transparent; padding: 0; font-size: 15px; min-height: 44px; }
+.wb-search input:focus-visible { outline: none; }
+.wb-search:focus-within, .daily-sheet .vitals-input:focus-within { outline: 2px solid var(--jade); outline-offset: 2px; }
+.wb-filters { display: flex; flex-wrap: wrap; column-gap: 24px; margin: 14px 0 13px; }
+.wb-filters button { padding: 0 2px; color: var(--ink-soft); font-size: 14px; min-height: 44px; border-bottom: 2px solid transparent; }
+.wb-filters button[aria-pressed="true"] { border-color: var(--jade); color: var(--jade); font-weight: 650; }
+.wb-articles { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 0 22px; }
+.wb-articles:not(:has(details:not([hidden]))) { display: none; }
+.wb-articles .knowledge-card { border: 0; border-radius: 0; border-bottom: 1px solid var(--line); background: transparent; box-shadow: none; }
+.wb-articles .knowledge-card:last-child, .wb-articles .knowledge-card:not([hidden]):not(:has(~ details:not([hidden]))) { border-bottom: 0; }
+.wb-articles .knowledge-card summary { display: grid; grid-template-columns: 84px 1fr 24px; align-items: start; gap: 12px; padding: 19px 0; }
+.wb-articles .knowledge-card summary:focus-visible { outline-offset: -2px; }
+.wb-articles .wb-topic { font-size: 13px; color: var(--jade); line-height: 24px; }
+.wb-question-copy { display: grid; gap: 4px; }
+.wb-question-copy strong { color: var(--ink); font-size: 16px; line-height: 1.5; font-weight: 600; }
+.wb-question-copy span { font-size: 13px; color: var(--muted-dark); line-height: 1.6; }
+.wb-articles .knowledge-card summary > .icon { margin-top: 3px; color: var(--jade); }
+.wb-articles .knowledge-card[open] summary > .icon { transform: rotate(180deg); }
+.wb-articles .knowledge-card[open] .wb-question-copy strong,
+.wb-articles .knowledge-card summary:hover strong { color: var(--jade); }
+.wb-articles .knowledge-body { padding: 0 36px 14px 96px; color: var(--ink-soft); font-size: 15px; line-height: 1.85; }
+.wb-articles .knowledge-body p { max-width: 54em; }
+.wb-articles .knowledge-body a, .wb-refs a, .wb-empty button { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--jade); min-height: 44px; text-decoration: underline; text-underline-offset: 4px; }
+.wb-articles .knowledge-body a { margin-top: 6px; }
+.wb-articles .knowledge-body a .icon { width: 16px; height: 16px; }
+.wb-refs { margin: 19px 0 6px; color: var(--muted-dark); font-size: 13px; }
+.wb-refs a { margin-right: 18px; }
+.wb-empty { text-align: center; padding: 42px 8px; color: var(--ink-soft); }
+
+.wb-history-sheet .modal-head p, .daily-sheet .modal-head p { color: var(--muted-dark); font-size: 13px; }
+.wb-history-top h3 { font-size: 15px; font-weight: 650; }
+.wb-history-top span, .wb-date-bar span { font-size: 13px; color: var(--muted-dark); }
+.wb-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin: 12px 0 16px; }
+.wb-day { display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 88px; padding: 7px 0; border-radius: 9px; background: var(--surface-soft); border: 1px solid var(--line); color: var(--ink-soft); }
+.wb-day.has-log { color: var(--jade); background: var(--jade-soft); border-color: transparent; }
+.wb-day:hover { border-color: var(--jade); }
+.wb-day small { font-size: 12px; }
+.wb-day strong { font-size: 18px; font-variant-numeric: tabular-nums; font-weight: 650; }
+.wb-day .icon { width: 16px; height: 16px; stroke-width: 2.2; }
+.wb-lookup { display: flex; gap: 10px; align-items: flex-end; margin-bottom: 23px; }
+.wb-lookup .field { flex: 1; min-width: 0; }
+.wb-lookup .field > span { font-size: 13px; }
+.wb-lookup input, .wb-lookup button, .wb-history .btn { min-height: 44px; font-size: 14px; }
+.wb-lookup input[type=date] { height: 44px; min-width: 0; width: 100%; font-size: 16px; }
+.wb-lookup-error { color: var(--coral-deep); font-size: 13px; margin-top: -15px; margin-bottom: 13px; }
+.wb-history-list { padding: 0; list-style: none; margin: 10px 0 0; }
+.wb-history-row { width: 100%; text-align: left; display: grid; grid-template-columns: 115px 1fr auto; gap: 14px; align-items: start; padding: 15px 0; border-top: 1px solid var(--line); font-size: 14px; color: var(--ink); }
+.wb-history-row:hover { background: var(--surface-soft); }
+.wb-history-date { font-weight: 600; font-variant-numeric: tabular-nums; }
+.wb-history-date small { font-weight: 400; color: var(--muted-dark); display: block; font-size: 12px; }
+.wb-history-copy { display: grid; min-width: 0; gap: 3px; line-height: 1.65; color: var(--ink-soft); font-size: 13px; overflow-wrap: anywhere; }
+.wb-history-copy strong { font-size: 14px; font-weight: 500; }
+.wb-history-note { color: var(--muted-dark); white-space: pre-line; }
+.wb-history-edit, .wb-history-flag { display: inline-flex; align-items: center; gap: 6px; color: var(--jade); font-size: 13px; }
+.wb-history-flag { color: var(--coral-deep); }
+.wb-history-row .icon { width: 15px; height: 15px; }
+.wb-history-empty { margin: 22px 0; color: var(--muted-dark); text-align: center; font-size: 14px; }
+.wb-load-more { width: 100%; }
+
+
+.wb-date-bar { padding: 11px 13px; margin-bottom: 18px; background: var(--surface-soft); border-radius: var(--radius-sm); }
+.wb-date-bar strong { display: block; font-size: 15px; font-weight: 600; }
+.wb-date-bar span { display: block; margin-top: 2px; font-size: 12px; }
+.daily-sheet .btn, .daily-sheet [data-clear-symptoms] { min-height: 44px; font-size: 14px; }
+.daily-sheet .form-section-heading h3 { font-size: 15px; }
+.daily-sheet .form-section-heading > span { font-size: 12px; color: var(--muted-dark); }
+.daily-sheet .vitals-input-copy > span:first-child, .daily-sheet .inline-input small { font-size: 12px; color: var(--ink-soft); }
+.daily-sheet .inline-input input { font-family: var(--font-sans); font-size: 20px; width: 75px; }
+.daily-sheet .symptom-grid, .daily-sheet .flag-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; }
+.daily-sheet .symptom-input-row { min-height: 56px; gap: 6px; }
+.daily-sheet .symptom-input-name { font-size: 14px; color: var(--ink-soft); }
+.daily-sheet .severity-option span { font-size: 13px; width: 44px; height: 44px; color: var(--ink-soft); }
+.daily-sheet .severity-option input:checked + span { color: #fff; }
+.daily-sheet .severity-option.sev-2 input:checked + span { background: #886221; }
+.daily-sheet .severity-option.sev-3 input:checked + span { background: var(--coral-deep); }
+.daily-sheet .feeling-option span { min-height: 44px; font-size: 13px; }
+.daily-sheet .flag-option { min-height: 48px; padding: 9px 0; }
+.daily-sheet .flag-checkbox { width: 19px; height: 19px; flex-basis: 19px; }
+.daily-sheet .flag-option strong { font-size: 14px; color: #783b2c; }
+.daily-sheet .flag-option small { font-size: 12px; line-height: 1.65; color: #77584b; }
+.daily-sheet .safety-check-intro { font-size: 13px; color: #783b2c; line-height: 1.7; }
+.wb-safety-response { padding: 14px; color: #783b2c; background: #fcf2eb; border-left: 3px solid var(--coral-deep); line-height: 1.7; font-size: 14px; }
+.wb-safety-response:empty { display: none; }
+.wb-safety-response > * + p { margin-top: 6px; }
+.daily-sheet .field > span { font-size: 13px; }
+.daily-sheet textarea { font-size: 15px; line-height: 1.6; }
+.daily-sheet .modal-foot .wb-delete { margin-right: auto; color: var(--coral-deep); flex: 0 0 auto; }
+
+@media (max-width: 740px) {
+  .wb-alert-panel { padding: 16px; margin-bottom: 22px; }
+  .wb-alert-panel h2, .wb-query h2 { font-size: 17px; }
+  .wb-alert-grid { grid-template-columns: 1fr; gap: 12px; margin-top: 12px; padding-top: 12px; }
+  .wb-alert-grid > div, .wb-alert-grid > div + div { padding: 0; border: 0; }
+  .wb-alert-grid p { margin-top: 2px; }
+  .wb-query { flex-direction: column; align-items: flex-start; gap: 9px; }
+  .wb-search { width: 100%; }
+  .wb-search input, .daily-sheet textarea { font-size: 16px; }
+  .wb-filters { column-gap: 13px; margin: 5px 0 11px; }
+  .wb-filters button { font-size: 13px; padding: 0; }
+  .wb-articles { padding: 0 15px; }
+  .wb-articles .knowledge-card summary { grid-template-columns: 1fr 20px; padding: 13px 0; gap: 3px 7px; }
+  .wb-articles .wb-topic { font-size: 12px; line-height: 1.55; }
+  .wb-articles .knowledge-card summary > .icon { grid-column: 2; grid-row: 1 / 3; align-self: center; }
+  .wb-question-copy { grid-column: 1; grid-row: 2; }
+  .wb-question-copy strong { font-size: 15px; }
+  .wb-articles .knowledge-body { padding: 0 0 10px; font-size: 14px; }
+  .wb-history-row { grid-template-columns: 1fr auto; gap: 6px; }
+  .wb-history-date small { display: inline; margin-left: 8px; }
+  .wb-history-copy { grid-column: 1 / -1; grid-row: 2; }
+  .wb-history-edit { grid-column: 2; grid-row: 1; }
+  .daily-sheet .symptom-grid, .daily-sheet .flag-options { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .wb-lookup .btn { padding: 0 10px; font-size: 13px; }
+  .wb-lookup input[type=date] { padding: 5px 8px; }
+  .wb-week { gap: 3px; }
+  .wb-day { min-height: 78px; }
+  .wb-day strong { font-size: 16px; }
+  .daily-sheet .vitals-form-grid { grid-template-columns: 1fr; }
+  .daily-sheet .vitals-input-copy { display: flex; justify-content: space-between; align-items: center; flex: 1; gap: 10px; }
+  .daily-sheet .vitals-input-copy > span:first-child { font-size: 14px; }
+  .daily-sheet .inline-input small { min-width: 32px; }
+  .daily-sheet .inline-input input { text-align: right; padding-right: 6px; }
+  .wb-date-bar { gap: 8px; padding: 9px; }
+  .wb-date-bar strong { font-size: 13px; }
+  .daily-sheet .wb-date-bar .btn { padding: 0 8px; font-size: 13px; }
+  .daily-sheet .modal-foot .btn { padding: 0 9px; }
+  .daily-sheet .modal-foot .wb-delete { width: 44px; padding: 0; }
+  .daily-sheet .wb-delete span { display: none; }
+}
+@media (max-width: 360px) {
+  .daily-sheet .severity-option span { width: 38px; }
+  .daily-sheet .feeling-option span { font-size: 12px; }
+  .daily-sheet .btn { font-size: 13px; }
+  .wb-filters { column-gap: 10px; }
+  .wb-filters button { font-size: 12px; }
+}

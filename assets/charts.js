@@ -8,7 +8,8 @@
   window.JK = window.JK || {};
   let chartCounter = 0;
 
-  const { formatNumber, formatMonthDay, formatDate, weekdayCN, fromDateKey, pad } = window.JK.utils;
+  const { formatEntry, formatEntryRange, formatDate, weekdayCN, fromDateKey, pad } = window.JK.utils;
+  const { compareEntries, sameReference, statusCopy, statusTone } = window.JK.model;
   const { INDICATORS } = window.JK.const;
 
   function escapeHTML(value) {
@@ -46,18 +47,17 @@
     const niceMax = Math.ceil(max / step) * step;
     if (floorZero) niceMin = Math.max(0, niceMin);
     const ticks = [];
-    for (let value = niceMin; value <= niceMax + step * 0.001; value += step) {
-      ticks.push(Number(value.toFixed(8)));
+    for (let i = 0; i <= target + 3; i++) {
+      const value = niceMin + i * step;
+      if (value > niceMax + step * 0.001) break;
+      ticks.push(Number(value.toPrecision(12)));
     }
     return { min: niceMin, max: niceMax, ticks };
   }
 
   function formatTick(value) {
-    if (Math.abs(value) >= 1000) return Math.round(value).toLocaleString('en-US');
-    if (Math.abs(value) >= 100) return String(Math.round(value));
-    if (Math.abs(value) >= 1) return String(Number(value.toFixed(2)));
-    if (value === 0) return '0';
-    return String(Number(value.toPrecision(2)));
+    const str = String(value);
+    return str.length <= 6 ? str : value.toExponential(1).replace('e+', 'e');
   }
 
   function xLabel(date, spanDays) {
@@ -68,10 +68,7 @@
   }
 
   function tooltipStatusCopy(point) {
-    const meta = INDICATORS[point.key] || {};
-    if (point.status === 'high') return meta.antibody ? '高于参考' : '偏高';
-    if (point.status === 'low') return '偏低';
-    return '参考内';
+    return statusCopy(point.status, point.key);
   }
 
   function mountLineChart(container, config) {
@@ -80,6 +77,7 @@
     let destroyed = false;
     let currentWidth = 0;
     let frame = null;
+    let activeIndex = -1;
 
     function destroy() {
       destroyed = true;
@@ -94,7 +92,8 @@
       const compact = Boolean(config.compact);
       const theme = config.variant === 'dark' ? 'dark' : 'light';
       const height = config.height || (compact ? 180 : 330);
-      const points = (config.points || []).slice().sort((a, b) => a.date < b.date ? -1 : 1);
+      const points = (config.points || []).map((point) => ({ ...config.reference, ...point }))
+        .sort((a, b) => a.date.localeCompare(b.date));
       const indicator = INDICATORS[config.indicator] || {};
       const accent = config.color || (theme === 'dark' ? '#b9dccc' : indicator.color || '#2f7464');
       const muted = theme === 'dark' ? 'rgba(244,242,233,.58)' : '#84908b';
@@ -105,7 +104,7 @@
       const surface = theme === 'dark' ? '#173f37' : '#fffdfa';
       const highColor = theme === 'dark' ? '#f2a98f' : '#c76548';
       const lowColor = theme === 'dark' ? '#9fc4e1' : '#4e7e9f';
-      const padLeft = compact ? 18 : 48;
+      const padLeft = compact ? 18 : 52;
       const padRight = compact ? 14 : 22;
       const padTop = compact ? 18 : 30;
       const padBottom = compact ? 26 : 34;
@@ -124,26 +123,19 @@
         return;
       }
 
-      const refLow = Number.isFinite(Number(config.reference && config.reference.low))
-        ? Number(config.reference.low)
-        : Number(points[points.length - 1].low);
-      const refHigh = Number.isFinite(Number(config.reference && config.reference.high))
-        ? Number(config.reference.high)
-        : Number(points[points.length - 1].high);
-
-      const values = points.map((p) => p.value);
-      const domainCandidates = values.slice();
-      if (config.showReference !== false && Number.isFinite(refLow)) domainCandidates.push(refLow);
-      if (config.showReference !== false && Number.isFinite(refHigh)) domainCandidates.push(refHigh);
-      const domainMin = Math.min.apply(null, domainCandidates);
-      const allNonNegative = domainCandidates.every((value) => Number(value) >= 0);
-      const yScale = buildYScale(domainMin, Math.max.apply(null, domainCandidates), compact ? 3 : 4, allNonNegative);
+      let domainMin = Infinity;
+      let domainMax = -Infinity;
+      points.forEach((point) => {
+        const hasRef = config.showReference !== false && Number.isFinite(point.low) && Number.isFinite(point.high);
+        domainMin = Math.min(domainMin, point.value, hasRef ? point.low : Infinity);
+        domainMax = Math.max(domainMax, point.value, hasRef ? point.high : -Infinity);
+      });
+      const yScale = buildYScale(domainMin, domainMax, compact ? 3 : 4, domainMin >= 0);
       const yMin = yScale.min;
       const yMax = yScale.max;
 
-      const dates = points.map((p) => fromDateKey(p.date).getTime());
-      const minDate = Math.min.apply(null, dates);
-      const maxDate = Math.max.apply(null, dates);
+      const minDate = fromDateKey(points[0].date).getTime();
+      const maxDate = fromDateKey(points[points.length - 1].date).getTime();
       const spanDays = Math.max(1, Math.round((maxDate - minDate) / 86400000));
       const xFor = (p) => {
         if (points.length === 1 || maxDate === minDate) return padLeft + plotWidth / 2;
@@ -156,7 +148,7 @@
         point: p,
         x: xFor(p),
         y: yFor(p.value),
-        status: p.status || 'in-range'
+        status: p.status || 'unknown'
       }));
 
       const svgNS = 'http://www.w3.org/2000/svg';
@@ -166,10 +158,12 @@
       svg.setAttribute('width', '100%');
       svg.setAttribute('height', String(height));
       svg.setAttribute('preserveAspectRatio', 'none');
-      svg.setAttribute('role', 'img');
+      svg.setAttribute('role', 'group');
+      svg.setAttribute('tabindex', '0');
       const first = points[0];
       const last = points[points.length - 1];
-      const summary = `${indicator.name || config.indicator} 趋势：${formatDate(first.date)} ${formatNumber(first.value, config.indicator)} 至 ${formatDate(last.date)} ${formatNumber(last.value, config.indicator)} ${indicator.unit || ''}。最新一次${tooltipStatusCopy(last)}。`;
+      const describe = (point) => `${formatDate(point.date, { year: true })} · ${formatEntry(point, config.indicator)} ${indicator.unit || ''}，${tooltipStatusCopy(point)}，参考 ${formatEntryRange(point, config.indicator)}`;
+      const summary = `${indicator.name || config.indicator}，共 ${points.length} 次检查。${points.length > 1 ? `首次 ${describe(first)}。` : ''}最近 ${describe(last)}。左右键依次查看${config.onSelect ? '，回车打开详情' : ''}。`;
       svg.setAttribute('aria-label', summary);
 
       const title = document.createElementNS(svgNS, 'title');
@@ -220,42 +214,40 @@
         });
       }
 
-      // Reference band.
-      if (config.showReference !== false && Number.isFinite(refLow) && Number.isFinite(refHigh)) {
-        const rawTop = yFor(refHigh);
-        const rawBottom = yFor(refLow);
-        const top = Math.max(padTop - 2, rawTop);
-        const bottom = Math.min(padTop + plotHeight + 2, rawBottom);
-        if (bottom > top) {
+      // Adjacent visits with the same reference share a band. Split at the
+      // midpoint so a new laboratory never recolors older observations.
+      if (config.showReference !== false) {
+        const bands = [];
+        positions.forEach(({ point, x }, i) => {
+          const prev = bands[bands.length - 1];
+          if (prev && sameReference(prev.point, point, config.indicator)) return;
+          const left = i ? (positions[i - 1].x + x) / 2 : padLeft;
+          if (prev) prev.right = left;
+          bands.push({ point, left, right: padLeft + plotWidth });
+        });
+        bands.forEach(({ point, left, right }) => {
+          const top = yFor(point.high);
+          const bottom = yFor(point.low);
+          if (!(bottom > top && right > left)) return;
           const band = document.createElementNS(svgNS, 'rect');
-          band.setAttribute('x', padLeft);
+          band.setAttribute('class', 'chart-reference');
+          band.setAttribute('x', left);
           band.setAttribute('y', top);
-          band.setAttribute('width', plotWidth);
+          band.setAttribute('width', right - left);
           band.setAttribute('height', bottom - top);
           band.setAttribute('fill', bandFill);
           svg.appendChild(band);
-          [top, bottom].forEach((y) => {
+          (point.upperOnly ? [top] : [top, bottom]).forEach((y) => {
             const line = document.createElementNS(svgNS, 'line');
-            line.setAttribute('x1', padLeft);
-            line.setAttribute('x2', padLeft + plotWidth);
+            line.setAttribute('x1', left);
+            line.setAttribute('x2', right);
             line.setAttribute('y1', y);
             line.setAttribute('y2', y);
             line.setAttribute('stroke', bandLine);
             line.setAttribute('stroke-dasharray', '3 5');
-            line.setAttribute('stroke-width', '1');
             svg.appendChild(line);
           });
-          if (!compact && bottom - top > 24) {
-            const label = document.createElementNS(svgNS, 'text');
-            label.setAttribute('x', padLeft + plotWidth - 8);
-            label.setAttribute('y', top + 15);
-            label.setAttribute('text-anchor', 'end');
-            label.setAttribute('fill', muted);
-            label.setAttribute('class', 'chart-band-label');
-            label.textContent = '参考范围';
-            svg.appendChild(label);
-          }
-        }
+        });
       }
 
       // X axis baseline.
@@ -270,42 +262,45 @@
         svg.appendChild(axis);
       }
 
-      // X labels (max 6, deduplicated).
+      // Use pixel spacing rather than equally spaced indexes for clustered dates.
       if (config.showXAxis !== false) {
-        const labelCount = Math.min(compact ? 3 : 6, points.length);
-        const indexes = new Set();
-        if (labelCount === 1) indexes.add(0);
-        else {
-          for (let i = 0; i < labelCount; i += 1) {
-            indexes.add(Math.round((i / (labelCount - 1)) * (points.length - 1)));
-          }
-        }
-        Array.from(indexes).sort((a, b) => a - b).forEach((index, position, arr) => {
-          const pos = positions[index];
-          const d = fromDateKey(points[index].date);
-          if (!pos || !d) return;
-          let text = xLabel(points[index].date, spanDays);
-          if (index === 0 && spanDays > 300) text = `${d.getFullYear()}.${pad(d.getMonth() + 1)}`;
-          const textEl = document.createElementNS(svgNS, 'text');
-          let anchor = 'middle';
-          let x = pos.x;
-          if (position === 0 && x < padLeft + 22) { anchor = 'start'; x = padLeft; }
-          if (position === arr.length - 1 && x > padLeft + plotWidth - 22) { anchor = 'end'; x = padLeft + plotWidth; }
-          textEl.setAttribute('x', x);
-          textEl.setAttribute('y', height - 10);
-          textEl.setAttribute('text-anchor', anchor);
-          textEl.setAttribute('fill', muted);
-          textEl.setAttribute('class', 'chart-axis-label');
-          textEl.textContent = text;
-          svg.appendChild(textEl);
+        const limit = compact ? 3 : 6;
+        const gap = Math.max(spanDays > 300 ? 78 : 56, plotWidth / (limit - 1));
+        const labels = [positions[0]];
+        const tail = positions[positions.length - 1];
+        positions.slice(1, -1).forEach((pos) => {
+          if (pos.x - labels[labels.length - 1].x >= gap && tail.x - pos.x >= gap) labels.push(pos);
+        });
+        if (tail.x - labels[0].x >= 48) labels.push(tail);
+        labels.forEach((pos, i) => {
+          const node = document.createElementNS(svgNS, 'text');
+          const anchor = labels.length === 1 ? 'middle' : !i ? 'start' : i === labels.length - 1 ? 'end' : 'middle';
+          node.setAttribute('x', pos.x);
+          node.setAttribute('y', height - 10);
+          node.setAttribute('text-anchor', anchor);
+          node.setAttribute('fill', muted);
+          node.setAttribute('class', 'chart-axis-label');
+          node.textContent = xLabel(pos.point.date, spanDays);
+          svg.appendChild(node);
         });
       }
 
       // Area + line.
-      const lineD = positions.map((pos, i) => `${i === 0 ? 'M' : 'L'}${pos.x.toFixed(2)},${pos.y.toFixed(2)}`).join(' ');
-      if (positions.length > 1) {
+      const segments = [];
+      positions.forEach((pos, i) => {
+        if (pos.point.op) return;
+        if (!i || compareEntries(pos.point, positions[i - 1].point, config.indicator) === null) segments.push([]);
+        segments[segments.length - 1].push(pos);
+      });
+      const paths = segments.filter((segment) => segment.length > 1).map((segment) => ({
+        d: segment.map((pos, i) => `${i ? 'L' : 'M'}${pos.x.toFixed(2)},${pos.y.toFixed(2)}`).join(' '),
+        left: segment[0].x,
+        right: segment[segment.length - 1].x
+      }));
+      const lineD = paths.map(({ d }) => d).join(' ');
+      if (lineD) {
         const baseY = padTop + plotHeight;
-        const areaD = `${lineD} L${positions[positions.length - 1].x.toFixed(2)},${baseY} L${positions[0].x.toFixed(2)},${baseY} Z`;
+        const areaD = paths.map(({ d, left, right }) => `${d} L${right},${baseY} L${left},${baseY} Z`).join(' ');
         const area = document.createElementNS(svgNS, 'path');
         area.setAttribute('d', areaD);
         area.setAttribute('fill', `url(#${gradientId})`);
@@ -313,7 +308,7 @@
         svg.appendChild(area);
       }
 
-      if (positions.length > 1) {
+      if (lineD) {
         const path = document.createElementNS(svgNS, 'path');
         path.setAttribute('d', lineD);
         path.setAttribute('fill', 'none');
@@ -327,6 +322,7 @@
           requestAnimationFrame(() => {
             try {
               const length = path.getTotalLength();
+              if (!length || !path.animate) return;
               path.style.strokeDasharray = String(length);
               path.style.strokeDashoffset = String(length);
               path.animate(
@@ -339,35 +335,40 @@
       }
 
       // Points.
-      const visibleDots = !compact || points.length <= 14;
+      const pointColor = (status) => status === 'high' ? highColor : status === 'low' ? lowColor : status === 'in-range' ? accent : muted;
       positions.forEach((pos, index) => {
-        const statusColor = pos.status === 'high' ? highColor : pos.status === 'low' ? lowColor : accent;
+        const statusColor = pointColor(pos.status);
         const isLast = index === positions.length - 1;
-        if (visibleDots) {
-          if (isLast) {
-            const ring = document.createElementNS(svgNS, 'circle');
-            ring.setAttribute('cx', pos.x);
-            ring.setAttribute('cy', pos.y);
-            ring.setAttribute('r', compact ? '7' : '8');
-            ring.setAttribute('fill', statusColor);
-            ring.setAttribute('opacity', theme === 'dark' ? '.22' : '.14');
-            ring.setAttribute('class', 'chart-point-ring');
-            svg.appendChild(ring);
-          }
-          const dot = document.createElementNS(svgNS, 'circle');
+        if (isLast) {
+          const ring = document.createElementNS(svgNS, 'circle');
+          ring.setAttribute('cx', pos.x);
+          ring.setAttribute('cy', pos.y);
+          ring.setAttribute('r', compact ? '7' : '8');
+          ring.setAttribute('fill', statusColor);
+          ring.setAttribute('opacity', theme === 'dark' ? '.22' : '.14');
+          ring.setAttribute('class', 'chart-point-ring');
+          svg.appendChild(ring);
+        }
+        const dot = document.createElementNS(svgNS, pos.point.op ? 'path' : 'circle');
+        if (pos.point.op) {
+          const sign = pos.point.op === '<' ? 1 : -1;
+          const radius = compact ? 4 : 5;
+          dot.setAttribute('d', `M${pos.x - radius},${pos.y - sign * 3} h${2 * radius} l-${radius},${sign * (radius + 3)} Z`);
+          dot.setAttribute('stroke-linejoin', 'round');
+        } else {
           dot.setAttribute('cx', pos.x);
           dot.setAttribute('cy', pos.y);
           dot.setAttribute('r', isLast ? (compact ? '4.2' : '4.8') : (compact ? '3' : '3.6'));
-          dot.setAttribute('fill', surface);
-          dot.setAttribute('stroke', statusColor);
-          dot.setAttribute('stroke-width', isLast ? '2.6' : '2');
-          dot.setAttribute('class', 'chart-point');
-          dot.setAttribute('data-index', String(index));
-          const dotTitle = document.createElementNS(svgNS, 'title');
-          dotTitle.textContent = `${formatDate(pos.point.date)} · ${formatNumber(pos.point.value, config.indicator)} ${indicator.unit || ''}`;
-          dot.appendChild(dotTitle);
-          svg.appendChild(dot);
         }
+        dot.setAttribute('fill', surface);
+        dot.setAttribute('stroke', statusColor);
+        dot.setAttribute('stroke-width', isLast ? '2.6' : '2');
+        dot.setAttribute('class', 'chart-point');
+        dot.setAttribute('data-index', String(index));
+        const dotTitle = document.createElementNS(svgNS, 'title');
+        dotTitle.textContent = describe(pos.point);
+        dot.appendChild(dotTitle);
+        svg.appendChild(dot);
       });
 
       // Hover guide.
@@ -395,8 +396,6 @@
       tooltip.hidden = true;
       container.appendChild(tooltip);
 
-      let activeIndex = -1;
-
       function positionTooltip(pos, point) {
         const tipWidth = 184;
         const px = pos.x;
@@ -407,11 +406,11 @@
         tooltip.style.top = `${useBelow ? py + 18 : py - 14}px`;
         tooltip.classList.toggle('tooltip-below', useBelow);
         const statusText = tooltipStatusCopy(point);
-        const statusClass = point.status === 'high' ? 'high' : point.status === 'low' ? 'low' : 'ok';
+        const statusClass = statusTone(point.status);
         tooltip.innerHTML = `
-          <span class="tip-date">${formatMonthDay(point.date)} · ${weekdayCN(point.date)}</span>
-          <span class="tip-value">${formatNumber(point.value, config.indicator)} <em>${escapeHTML(indicator.unit || '')}</em></span>
-          <span class="tip-meta"><span class="tip-status ${statusClass}">${statusText}</span><span>参考 ${escapeHTML(window.JK.utils.formatRange(refLow, refHigh, config.indicator))}</span></span>
+          <span class="tip-date">${formatDate(point.date, { year: true })} · ${weekdayCN(point.date)}</span>
+          <span class="tip-value">${escapeHTML(formatEntry(point, config.indicator))} <em>${escapeHTML(indicator.unit || '')}</em></span>
+          <span class="tip-meta"><span class="tip-status ${statusClass}">${statusText}</span><span>参考 ${escapeHTML(formatEntryRange(point, config.indicator))}</span></span>
         `;
         tooltip.hidden = false;
       }
@@ -425,7 +424,8 @@
         guide.setAttribute('visibility', 'visible');
         hoverDot.setAttribute('cx', pos.x);
         hoverDot.setAttribute('cy', pos.y);
-        hoverDot.setAttribute('visibility', 'visible');
+        hoverDot.setAttribute('stroke', pointColor(pos.status));
+        hoverDot.setAttribute('visibility', pos.point.op ? 'hidden' : 'visible');
         positionTooltip(pos, pos.point);
         Array.from(svg.querySelectorAll('.chart-point')).forEach((dot) => {
           dot.classList.toggle('is-active', Number(dot.getAttribute('data-index')) === index);
@@ -440,40 +440,58 @@
         Array.from(svg.querySelectorAll('.chart-point.is-active')).forEach((dot) => dot.classList.remove('is-active'));
       }
 
+      function nearestPoint(event) {
+        const rect = svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return -1;
+        const x = ((event.clientX - rect.left) / rect.width) * width;
+        const y = ((event.clientY - rect.top) / rect.height) * height;
+        let nearest = -1;
+        let distance = Infinity;
+        positions.forEach((pos, index) => {
+          const dx = Math.abs(pos.x - x);
+          const dy = Math.abs(pos.y - y);
+          if (dx > 30) return;
+          const d = Math.hypot(dx, dy * (dx <= 12 && dy <= 12 ? 0.15 : 0.08));
+          if (d < distance) { distance = d; nearest = index; }
+        });
+        return nearest;
+      }
+
       svg.addEventListener('pointermove', (event) => {
         if (event.pointerType === 'touch') return;
-        const rect = svg.getBoundingClientRect();
-        if (!rect.width) return;
-        const localX = ((event.clientX - rect.left) / rect.width) * width;
-        let nearest = 0;
-        let smallest = Infinity;
-        positions.forEach((pos, index) => {
-          const distance = Math.abs(pos.x - localX);
-          if (distance < smallest) { smallest = distance; nearest = index; }
-        });
-        if (smallest <= Math.max(28, plotWidth / points.length)) setActive(nearest);
-        else hideActive();
+        const index = nearestPoint(event);
+        if (index === activeIndex) return;
+        if (index < 0) hideActive();
+        else setActive(index);
       });
-      svg.addEventListener('pointerleave', hideActive);
-
-      // Only an explicit point (hover on desktop, tap on mobile) opens a record.
-      svg.addEventListener('click', () => {
-        if (activeIndex < 0) return;
-        if (config.onSelect && positions[activeIndex]) config.onSelect(positions[activeIndex].point);
+      svg.addEventListener('pointerleave', (event) => {
+        if (event.pointerType !== 'touch') hideActive();
       });
-      svg.addEventListener('touchstart', (event) => {
-        const rect = svg.getBoundingClientRect();
-        const touch = event.touches && event.touches[0];
-        if (!touch) return;
-        const localX = ((touch.clientX - rect.left) / rect.width) * width;
-        let nearest = 0;
-        let smallest = Infinity;
-        positions.forEach((pos, index) => {
-          const distance = Math.abs(pos.x - localX);
-          if (distance < smallest) { smallest = distance; nearest = index; }
-        });
-        setActive(nearest);
-      }, { passive: true });
+      svg.addEventListener('click', (event) => {
+        const index = nearestPoint(event);
+        if (index < 0) return hideActive();
+        setActive(index);
+        config.onSelect?.(positions[index].point);
+      });
+      svg.addEventListener('focus', () => {
+        if (activeIndex < 0 && svg.matches(':focus-visible')) setActive(positions.length - 1);
+      });
+      svg.addEventListener('blur', hideActive);
+      svg.addEventListener('keydown', (event) => {
+        if (event.ctrlKey || event.altKey || event.metaKey) return;
+        const index = activeIndex < 0 ? positions.length - 1 : activeIndex;
+        switch (event.key) {
+          case 'ArrowLeft': setActive(Math.max(index - 1, 0)); break;
+          case 'ArrowRight': setActive(Math.min(index + 1, positions.length - 1)); break;
+          case 'Home': setActive(0); break;
+          case 'End': setActive(positions.length - 1); break;
+          case 'Escape': hideActive(); break;
+          case ' ':
+          case 'Enter': config.onSelect?.(positions[index].point); break;
+          default: return;
+        }
+        event.preventDefault();
+      });
 
       // Keep the latest point visible if a tooltip is open while resizing.
       if (activeIndex >= 0) setActive(Math.min(activeIndex, positions.length - 1));

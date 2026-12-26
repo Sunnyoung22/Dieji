@@ -20,7 +20,14 @@
   /* ------------------------------------------------------------------------
      App state
      ------------------------------------------------------------------------ */
-  let state = JK.data.loadState();
+  const pages = JK.pages;
+  const home = JK.home || (pages?.paired ? pages : null);
+  if (document.documentElement.hasAttribute('data-home') && !home) return;
+  let state = home ? home.loadState() : JK.data.loadState();
+  if (home && !state) {
+    if (pages) pages.storageProblem();
+    return;
+  }
   const initialLoadIssue = JK.data.getLoadStateIssue();
   let storageOK = true;
   try {
@@ -31,8 +38,9 @@
     storageOK = false;
   }
 
+  const embeddedProfile = document.getElementById('local-profile');
   if (!state) {
-    state = JK.data.buildDemoState();
+    state = embeddedProfile ? JK.data.normalizeState(JSON.parse(embeddedProfile.textContent)) : JK.data.buildDemoState();
     // Do not overwrite a parser-recoverable raw record before the user has had
     // a chance to preserve it from Settings.
     if (storageOK && !(initialLoadIssue && initialLoadIssue.type === 'corrupt')) {
@@ -45,6 +53,10 @@
   let trendState = { indicator: 'TSH', days: 365 };
   let chartInstances = [];
   let chartAnimationDisabled = false;
+  let homeMetric = 'FT3';
+  let renderSerial = 0;
+  let lastImport = null;
+  let renderedDay = '';
   let modalStack = [];
   let toastTimer = null;
 
@@ -53,6 +65,8 @@
   const toastRegion = document.getElementById('toastRegion');
   const demoBanner = document.getElementById('demoBanner');
   const storageIssueBanner = document.getElementById('storageIssueBanner');
+  const journey = JK.makeJourney({ read: () => state, esc, icon, button, pageHead, openModal, confirmDialog,
+    showFormError, finishSave, showToast, downloadFile, refresh: () => renderRoute({ preserveScroll:true, silent:true }) });
 
   /* ------------------------------------------------------------------------
      Generic helpers
@@ -66,6 +80,14 @@
     return `<svg class="icon${extraClass ? ' ' + extraClass : ''}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
   }
 
+  function indicatorKindText(key) {
+    const meta = INDICATORS[key];
+    if (!meta) return '';
+    if (meta.antibody) return '抗体阈值';
+    if (key === 'TT4' || key === 'TT3') return '总量指标';
+    return '';
+  }
+
   function nl2br(value) {
     return esc(value).replace(/\n/g, '<br>');
   }
@@ -75,7 +97,8 @@
   function todayKey() { return U.todayKey(); }
 
   function persist(quiet) {
-    const ok = JK.data.saveState(state);
+    const ok = home ? home.saveState(state) : JK.data.saveState(state);
+    storageOK = ok;
     if (!ok && !quiet) {
       storageOK = false;
       showToast('浏览器阻止了本地存储，关闭页面后新数据可能会丢失。请先导出备份。', 'warning', 7000);
@@ -134,6 +157,8 @@
     if (summary.out > 0) {
       return `<span class="result-pill watch">${summary.out} 项${detailed ? '核心指标' : ''}偏离</span>`;
     }
+    if (summary.uncertain) return '<span class="result-pill neutral">部分结果待核对</span>';
+    if (summary.total < PRIMARY_INDICATORS.length) return `<span class="result-pill good">已测 ${summary.total} 项参考内</span>`;
     return '<span class="result-pill good">核心指标参考内</span>';
   }
 
@@ -141,9 +166,9 @@
     if (latestValue === null || latestValue === undefined) return '<span class="delta-empty">—</span>';
     if (previousValue === null || previousValue === undefined) return '<span class="delta-empty">首次记录</span>';
     const diff = Number(latestValue) - Number(previousValue);
-    if (Math.abs(diff) < 0.0000001) return '<span class="delta-empty">与上次持平</span>';
+    if (diff === 0) return '<span class="delta-empty">与上次持平</span>';
     const direction = diff > 0 ? '↑' : '↓';
-    const valueText = U.formatNumber(Math.abs(diff), indicatorKey);
+    const valueText = esc(U.formatEntry({ value: Math.abs(diff) }, indicatorKey));
     return `<span class="delta-value"><span class="delta-arrow">${direction}</span>${valueText}${unit ? `<span class="delta-unit">${esc(unit)}</span>` : ''}<span class="delta-label">较上次</span></span>`;
   }
 
@@ -198,7 +223,8 @@
      Chrome: sidebar, demo state, active navigation
      ------------------------------------------------------------------------ */
   const ROUTE_META = {
-    overview: { title: '总览', documentTitle: '蝶迹 · 把甲功变化看得更明白' },
+    overview: { title: '总览', documentTitle: '蝶迹 · 甲亢随访' },
+    journey: { title: '病程回顾' },
     trends: { title: '指标趋势' },
     records: { title: '检查记录' },
     medications: { title: '用药与安全' },
@@ -217,7 +243,7 @@
     const sidebarAvatar = document.getElementById('sidebarAvatar');
     if (sidebarName) sidebarName.textContent = displayName;
     if (sidebarDiagnosis) sidebarDiagnosis.textContent = diagnosis;
-    if (sidebarAvatar) sidebarAvatar.textContent = initials(profile.name);
+    if (sidebarAvatar) sidebarAvatar.innerHTML = profile.name ? esc(initials(profile.name)) : icon('user');
 
     const demo = isDemo();
     ['sidebarDemoTag', 'mobileDemoTag'].forEach((id) => {
@@ -227,7 +253,11 @@
     if (demoBanner) demoBanner.hidden = !demo;
     if (storageIssueBanner) {
       const hasCorruptIssue = Boolean(initialLoadIssue && initialLoadIssue.type === 'corrupt');
-      storageIssueBanner.hidden = !hasCorruptIssue;
+      storageIssueBanner.hidden = Boolean(storageOK && !hasCorruptIssue);
+      if (!storageOK) {
+        const copy = storageIssueBanner.querySelector('[data-storage-issue-copy]');
+        if (copy) copy.textContent = '此浏览器无法保存记录。请立即到设置导出完整备份，避免关闭后丢失。';
+      }
       if (hasCorruptIssue) {
         const copy = storageIssueBanner.querySelector('[data-storage-issue-copy]');
         if (copy) {
@@ -241,9 +271,8 @@
     document.querySelectorAll('[data-nav]').forEach((link) => {
       const nav = link.getAttribute('data-nav');
       let active = nav === currentRoute;
-      if (nav === 'visits' && currentRoute === 'summary') active = true;
       if (link.closest('.mobile-nav')) {
-        if (nav === 'more' && ['visits', 'learn', 'settings', 'summary'].includes(currentRoute)) active = true;
+        if (nav === 'more' && ['records','journey','visits', 'learn', 'settings', 'summary'].includes(currentRoute)) active = true;
       }
       link.classList.toggle('is-active', active);
       if (active) link.setAttribute('aria-current', 'page');
@@ -251,7 +280,7 @@
     });
 
     const routeMeta = ROUTE_META[currentRoute] || ROUTE_META.overview;
-    document.title = routeMeta.documentTitle || `蝶迹 · ${routeMeta.title}`;
+    document.title = (routeMeta.documentTitle || `蝶迹 · ${routeMeta.title}`) + (embeddedProfile ? ' · 个人版' : '');
   }
 
   /* ------------------------------------------------------------------------
@@ -280,250 +309,113 @@
      OVERVIEW PAGE
      ------------------------------------------------------------------------ */
   function renderOverview() {
-    const latest = M.latestRecord(state);
-    const name = state.profile.name ? `，${esc(state.profile.name)}` : '';
-    const subtitle = latest
-      ? '把每一次复查连成线，也把每天的感受照顾好。'
-      : '从第一条甲功记录开始，慢慢看清身体的变化。';
+    const today = todayKey();
+    const day = state.profile.diagnosedAt && U.daysBetween(state.profile.diagnosedAt, today);
+    const latest = M.latestCoreRecord(state);
     const head = pageHead({
-      eyebrow: `${U.formatDate(todayKey(), { year: true })} · ${U.weekdayCN(todayKey())}`,
-      title: `${greeting()}${name}`,
-      subtitle,
-      actions: `
-        ${button('new-daily', '记录状态', { variant: 'secondary', icon: 'activity' })}
-        ${button('new-lab', '记录化验', { variant: 'primary', icon: 'plus' })}
-      `
+      eyebrow: `${U.formatDate(today, {year:true})} · ${U.weekdayCN(today)}${Number.isInteger(day) && day >= 0 ? '　/　确诊第 ' + (day+1) + ' 天' : ''}`,
+      title: greeting() + (state.profile.name ? '，' + esc(state.profile.name) : ''),
+      actions: `<a class="btn btn-secondary quick-summary" href="#/summary">${icon('file')}就诊摘要</a>
+        ${button('new-daily', '记录状态', { icon:'activity' })}
+        ${button('new-lab', '记录化验', { variant:'primary', icon:'plus' })}`
     });
-
-    return `
-      <div class="page overview-page">
-        ${head}
-        <div class="dashboard-grid">
-          ${renderHero(latest)}
-          ${renderNextVisitWidget()}
-          ${renderMedsWidget()}
-          ${renderDailyWidget()}
-          ${renderInsightsWidget()}
-          ${renderRecentRecords()}
-        </div>
-      </div>`;
+    const daily = M.latestDaily(state);
+    const warnings = daily?.date === today ? dailyWarnings(daily.flags || []) : [];
+    return `<div class="page overview-page">${head}
+      ${warnings.length ? `<section class="now-alert" role="alert">${icon('alert')}<div>${warnings}</div></section>` : ''}
+      <div class="care-grid">
+        ${renderHero(latest)}
+        ${renderMedsWidget()}
+        ${renderNextVisitWidget()}
+        ${renderAntibodies()}
+        ${renderDailyWidget()}
+        ${renderInsightsWidget()}
+        ${renderRecentRecords()}
+      </div>
+    </div>`;
   }
 
   function renderHero(latest) {
-    if (!latest) {
-      return `
-        <section class="hero-card hero-card-empty">
-          <div class="hero-orbit hero-orbit-one"></div>
-          <div class="hero-orbit hero-orbit-two"></div>
-          <div class="hero-empty-content">
-            <span class="hero-kicker"><span class="halo-dot"></span> 还没有甲功记录</span>
-            <h2>把第一次化验，<br>留在这里。</h2>
-            <p>录入 TSH、FT4、FT3 和化验单参考范围，下一次复查时就能直接看到变化。</p>
-            <button type="button" class="btn btn-light" data-action="new-lab">${icon('plus')}记录第一次化验</button>
-          </div>
-          <div class="hero-empty-art" aria-hidden="true">
-            <svg viewBox="0 0 240 190" fill="none">
-              <path d="M24 144C48 102 63 75 91 79c33 5 27 51 54 50 22-1 31-22 67-46" stroke="rgba(202,233,219,.35)" stroke-width="1.5" stroke-dasharray="4 6"/>
-              <circle cx="91" cy="79" r="5" fill="#b7daca"/>
-              <circle cx="145" cy="129" r="5" fill="#e0a98f"/>
-              <circle cx="212" cy="83" r="5" fill="#b7daca"/>
-              <rect x="39" y="28" width="154" height="1" fill="rgba(255,255,255,.08)"/>
-              <rect x="39" y="156" width="154" height="1" fill="rgba(255,255,255,.12)"/>
-            </svg>
-          </div>
-        </section>`;
-    }
+    const open = latest ? `<button type="button" class="mini-link as-button" data-action="open-record" data-id="${esc(latest.id)}">查看报告 ${icon('chevron-right')}</button>` : '';
+    const head = `<div class="care-heading"><h2>最近甲功</h2>${latest ? `<time>${latest.date.replaceAll('-', '.')}</time>` : ''}${open}</div>`;
+    if (!latest) return `<section class="card thyroid-focus">${head}${emptyBlock({icon:'trend',title:'还没有核心甲功记录',text:'录入 FT3、FT4 或 TSH 后，可在这里切换指标、查看趋势。',action:button('new-lab', '记录化验', {variant:'primary',icon:'plus'})})}</section>`;
+    const keys = ['FT3','FT4','TSH'];
+    const entry = key => M.getEntry(latest, key);
+    const key = entry(homeMetric) ? homeMetric : keys.find(entry);
+    const points = M.seriesFor(state, key, 0).slice(-10);
+    const previous = M.sortedRecords(state, false).find(r => r.id !== latest.id && M.getEntry(r,key));
+    const delta = M.compareEntries(latest, previous, key);
+    const change = !previous ? '首次记录' : delta == null ? '与上次结果不宜直接相减' :
+      `较 ${U.formatMonthDay(previous.date)} ${delta === 0 ? '持平' : (delta > 0 ? '升高 ' : '降低 ') + U.formatNumber(Math.abs(delta), key) + ' ' + INDICATORS[key].unit}`;
+    return `<section class="card thyroid-focus">
+      ${head}
+      <div class="thyroid-metrics" role="group" aria-label="切换甲功趋势指标">
+        ${keys.map(k => {
+          const val = entry(k);
+          const status = M.entryStatus(latest,k);
+          const hint = {high:'↑ 偏高',low:'↓ 偏低','in-range':'范围内',unknown:'待核对'}[status] || '未测';
+          return `<button type="button" data-action="home-metric" data-key="${k}" aria-pressed="${k===key}" ${val?'':'disabled'} class="number-tab">
+            <span class="metric-line">${k}<small class="ink-${toneForStatus(status)}">${val?hint:'未测'}</small></span>
+            <span class="metric-reading"><b>${esc(U.formatEntry(val,k))}</b> <small>${esc(INDICATORS[k].unit)}</small></span>
+            <span class="metric-limit">${val ? '参考 '+esc(U.formatEntryRange(val,k)) : '本次未检'}</span>
+          </button>`;
+        }).join('')}
+      </div>
+      <div class="curve-label"><strong>${key} 趋势</strong><span>${points.length} 次检查</span><span class="band-label">各次参考范围</span></div>
+      <div id="heroTrendChart" class="care-plot" data-indicator="${key}"></div>
+      <div class="curve-foot"><span>${esc(change)}</span>
+      <button type="button" class="mini-link as-button" data-action="home-trend" data-key="${key}">完整趋势 ${icon('arrow-right')}</button></div>
+    </section>`;
+  }
 
-    const available = INDICATOR_ORDER.filter((key) => INDICATORS[key] && M.getValue(latest, key) !== null);
-    const liveKey = PRIMARY_INDICATORS.find((key) => available.includes(key)) || available[0];
-    if (!liveKey) {
-      return renderHero(null);
-    }
-    const meta = INDICATORS[liveKey];
-    const value = M.getValue(latest, liveKey);
-    const status = M.entryStatus(latest, liveKey);
-    const ref = M.getReference(latest, liveKey);
-    const previous = M.previousRecord(state, latest);
-    const previousValue = previous ? M.getValue(previous, liveKey) : null;
-    const summary = M.corePanelSummary(latest);
-    const summaryTone = summary.out > 0 ? 'watch' : 'good';
-    const subKeys = PRIMARY_INDICATORS.filter((key) => key !== liveKey && M.getEntry(latest, key));
-    const series = M.seriesFor(state, liveKey, 183);
-    const headerHospital = latest.hospital || '未填写医院';
-    const periodsText = series.length > 1 ? '近 6 个月' : '本期记录';
-
-    return `
-      <section class="hero-card hero-card-live" aria-label="最近一次甲功">
-        <div class="hero-orbit hero-orbit-one"></div>
-        <div class="hero-orbit hero-orbit-two"></div>
-        <header class="hero-head">
-          <div>
-            <span class="hero-kicker"><span class="halo-dot"></span> 最近一次甲功</span>
-            <p class="hero-meta">${esc(pageDateLabel(latest.date))} · ${esc(headerHospital)}</p>
-          </div>
-          <span class="hero-panel-pill ${summaryTone}">${summary.total ? `核心 ${summary.inRange}/${summary.total} 参考内` : '记录已保存'}</span>
-        </header>
-        <div class="hero-grid">
-          <div class="hero-primary">
-            <div class="hero-metric-label">
-              <span class="hero-abbr">${liveKey}</span>
-              <span>${esc(meta.name)}</span>
-            </div>
-            <div class="hero-reading">
-              <strong>${U.formatNumber(value, liveKey)}</strong>
-              <span>${esc(meta.unit)}</span>
-            </div>
-            <div class="hero-status-line">
-              ${statusPill(status, liveKey, 'status-on-dark')}
-              <span class="hero-ref">参考 ${U.formatRange(ref.low, ref.high, liveKey)}</span>
-            </div>
-            <div class="hero-delta">${deltaMarkup(liveKey, value, previousValue, meta.unit)}</div>
-            <div class="hero-submetrics">
-              ${subKeys.map((key) => {
-                const subMeta = INDICATORS[key];
-                const subValue = M.getValue(latest, key);
-                const subStatus = M.entryStatus(latest, key);
-                return `
-                  <div class="hero-submetric">
-                    <span class="hero-submetric-label">${key} <span class="dot-art ${toneForStatus(subStatus)}"></span></span>
-                    <strong>${U.formatNumber(subValue, key)}<small>${esc(subMeta.unit)}</small></strong>
-                  </div>`;
-              }).join('')}
-            </div>
-          </div>
-          <div class="hero-visual">
-            <div class="hero-chart-caption">
-              <span>${periodsText} · ${liveKey}</span>
-              <span>${series.length} 次记录</span>
-            </div>
-            <div class="hero-chart" id="heroTrendChart" data-indicator="${liveKey}"></div>
-            <div class="hero-chart-foot">
-              <span>参考范围 ${U.formatRange(ref.low, ref.high, liveKey)}</span>
-              <span>${series.length > 1 ? '最近一次已在图中标记' : '等待下一次记录'}</span>
-            </div>
-          </div>
-        </div>
-        <footer class="hero-footer">
-          <span class="hero-footnote"><span class="hero-footnote-line"></span>${esc(latest.note ? latest.note : '参考范围来自你录入的化验单，治疗目标请以医生意见为准。')}</span>
-          <a class="hero-link" href="#/trends">查看完整趋势 ${icon('arrow-right')}</a>
-        </footer>
-      </section>`;
+  function renderAntibodies() {
+    const records = M.sortedRecords(state,false);
+    const rows = ['TRAb','TPOAb','TgAb'].map(k=>{
+      const r = records.find(row=>M.getEntry(row,k));
+      if (!r) return '';
+      const val = M.getEntry(r,k);
+      return `<button type="button" class="antibody-read" data-action="home-trend" data-key="${k}">
+        <span>${k}<small>${r.date}</small></span>
+        <span class="ab-result">${esc(U.formatEntry(val,k))} <small>${esc(INDICATORS[k].unit)}</small></span>
+        <span class="ab-ref">参考 ${esc(U.formatEntryRange(val,k))}</span>
+        <span class="ink-${toneForStatus(M.entryStatus(r,k))}">${esc(M.statusCopy(M.entryStatus(r,k),k))}</span>${icon('chevron-right')}</button>`;
+    }).join('');
+    return `<section class="card antibody-board">${cardHeader('抗体追踪','各指标最近一次结果','<a class="mini-link" href="#/journey">病程回顾 '+icon('arrow-right')+'</a>','records')}
+      ${rows || emptyBlock({compact:true,icon:'records',title:'暂无抗体记录',text:'在化验单的甲状腺抗体一栏，可单独录入 TRAb、TPOAb 或 TgAb。',action:button('new-lab','添加检查',{size:'sm'})})}
+    </section>`;
   }
 
   function renderNextVisitWidget() {
     const visit = M.upcomingVisit(state);
-    if (!visit) {
-      return `
-        <section class="card visit-card visit-card-empty">
-          ${cardHeader('下一次复查', '', `<a class="mini-link" href="#/visits">管理</a>`, 'calendar')}
-          ${emptyBlock({
-            icon: 'calendar',
-            title: '还没有安排复查',
-            text: '把下一次复诊记下来，提前准备，心里更有底。',
-            compact: true,
-            action: button('new-visit', '安排复查', { variant: 'secondary', size: 'sm', icon: 'plus' })
-          })}
-        </section>`;
-    }
+    const head = `<div class="care-heading">${icon('calendar')}<h2>下次复查</h2><a class="mini-link" href="#/visits">复查计划 ${icon('chevron-right')}</a></div>`;
+    if (!visit) return `<section class="card care-visit">${head}<h3>还没定下次复查时间</h3>${button('new-visit','安排复查',{size:'sm',icon:'plus'})}</section>`;
     const days = U.daysBetween(todayKey(), visit.date);
-    const prep = Array.isArray(visit.prep) ? visit.prep : [];
-    const done = prep.filter((item) => item.done).length;
-    const progress = prep.length ? Math.round((done / prep.length) * 100) : 0;
-    const shownPrep = prep.slice(0, 3);
-    const timeText = visit.time ? ` · ${visit.time}` : '';
-    const countdown = days === 0 ? '今天' : days === 1 ? '明天' : `${days} 天`;
-    const monthLabel = U.englishMonth(visit.date);
-    const dayNumber = U.fromDateKey(visit.date).getDate();
-
-    return `
-      <section class="card visit-card">
-        ${cardHeader('下一次复查', '', `<a class="mini-link" href="#/visits">详情 ${icon('chevron-right')}</a>`, 'calendar')}
-        <div class="visit-top">
-          <div class="visit-date-block">
-            <span class="visit-month">${monthLabel}</span>
-            <strong>${dayNumber}</strong>
-            <span class="visit-weekday">${U.weekdayCN(visit.date)}${timeText}</span>
-          </div>
-          <div class="visit-summary">
-            <span class="visit-countdown"><span class="countdown-dot"></span>${days < 0 ? '日期已过' : days === 0 ? '就是今天' : `还有 ${countdown}`}</span>
-            <h3>${esc(visit.type || '内分泌科复查')}</h3>
-            <p>${esc(visit.hospital || '医院待补充')}${visit.doctor ? `<span class="dot-divider">·</span>${esc(visit.doctor)}` : ''}</p>
-            ${visit.location ? `<p class="visit-location">${icon('clock')}${esc(visit.location)}</p>` : ''}
-          </div>
-        </div>
-        ${prep.length ? `
-          <div class="prep-block">
-            <div class="prep-head">
-              <span>复查准备</span>
-              <span>${done}/${prep.length}</span>
-            </div>
-            <div class="prep-progress"><span style="width:${progress}%"></span></div>
-            <div class="prep-mini-list">
-              ${shownPrep.map((item) => `
-                <button type="button" class="prep-mini ${item.done ? 'is-done' : ''}" data-action="toggle-prep" data-visit-id="${esc(visit.id)}" data-prep-id="${esc(item.id)}" aria-pressed="${Boolean(item.done)}">
-                  <span class="prep-check">${icon('check')}</span><span>${esc(item.text)}</span>
-                </button>`).join('')}
-            </div>
-          </div>` : ''}
-        <div class="visit-card-foot">
-          <span>${visit.purpose ? esc(visit.purpose) : '按医嘱准备复查项目'}</span>
-          <a class="inline-link" href="#/visits">复查计划 ${icon('arrow-right')}</a>
-        </div>
-      </section>`;
+    const prepared = visit.prep || [];
+    return `<section class="card care-visit">
+      ${head}
+      <p class="next-day"><strong>${U.formatDate(visit.date)}</strong><span>${days === 0 ? '今天' : '还有 '+days+' 天'}</span></p>
+      <p>${esc(visit.type || '复查')} · ${esc(visit.time || '时间待定')}${visit.hospital?' · '+esc(visit.hospital):''}</p>
+      ${prepared.length ? `<div class="readiness">${prepared.slice(0,3).map(p=>`<button type="button" data-action="toggle-prep" data-visit-id="${esc(visit.id)}" data-prep-id="${esc(p.id)}" aria-pressed="${!!p.done}"><i>${icon('check')}</i>${esc(p.text)}</button>`).join('')}</div>` : `<p>${esc(visit.purpose || '')}</p>`}
+      <div class="visit-jump"><button type="button" data-action="journey-ics" data-id="${esc(visit.id)}">${icon('download')}导出日历</button>
+      <a href="#/summary">就诊摘要 ${icon('arrow-right')}</a></div>
+    </section>`;
   }
 
   function renderMedsWidget() {
     const doses = M.dosesForDate(state, todayKey());
-    if (!doses.length) {
-      return `
-        <section class="card med-widget">
-          ${cardHeader('今日用药', '', `<a class="mini-link" href="#/medications">管理</a>`, 'pill')}
-          ${emptyBlock({
-            icon: 'pill',
-            title: '还没有记录用药',
-            text: '把医生开具的药物记录下来，方便回看和打卡。',
-            compact: true,
-            action: button('new-med', '添加药物', { variant: 'secondary', size: 'sm', icon: 'plus' })
-          })}
-        </section>`;
-    }
-    const taken = doses.filter((dose) => dose.taken).length;
-    const total = doses.length;
-    const pct = total ? Math.round((taken / total) * 100) : 0;
-    const allDone = taken === total;
-    const nextDose = doses.find((dose) => !dose.taken);
-
-    return `
-      <section class="card med-widget">
-        ${cardHeader('今日用药', '', `<a class="mini-link" href="#/medications">管理</a>`, 'pill')}
-        <div class="med-progress-row">
-          <div class="progress-ring" style="--progress:${pct}">
-            <div class="progress-ring-inner"><strong>${taken}</strong><span>/${total}</span></div>
-          </div>
-          <div class="med-progress-copy">
-            <strong>${allDone ? '今天的用药已打卡' : '按时服药，慢慢变好'}</strong>
-            <p>${allDone ? '记录完整，继续保持。' : nextDose ? `待记录：${nextDose.time} · ${esc(nextDose.medName)}` : '按医嘱完成今天的药物。'}</p>
-          </div>
-        </div>
-        <div class="dose-list dose-list-compact">
-          ${doses.slice(0, 3).map((dose) => `
-            <div class="dose-row ${dose.taken ? 'is-taken' : ''}">
-              <button type="button" class="dose-check" data-action="toggle-dose" data-dose-key="${esc(dose.key)}" aria-label="${dose.taken ? '取消记录' : '记录为已服'} ${esc(dose.medName)} ${esc(dose.time)}" aria-pressed="${dose.taken}">
-                ${icon('check')}
-              </button>
-              <div class="dose-copy">
-                <strong>${esc(dose.medName)}</strong>
-                <span>${esc(dose.time)}${dose.amount ? ` · ${esc(dose.amount)}` : ''}</span>
-              </div>
-              <span class="dose-state">${dose.taken ? '已服' : '待服'}</span>
-            </div>`).join('')}
-        </div>
-        ${doses.length > 3 ? `<p class="med-more-note">还有 ${doses.length - 3} 次用药，请前往用药页查看。</p>` : ''}
-        <div class="widget-foot">
-          <span class="subtle-note">${icon('lock')}只记录服药情况，不提供剂量建议</span>
-          <a class="inline-link" href="#/medications">全部用药 ${icon('arrow-right')}</a>
-        </div>
-      </section>`;
+    const label = d => {
+      const brand = state.medications.find(m=>m.id===d.medId)?.brand;
+      return [brand && brand !== d.medName ? brand : '',d.medName].filter(Boolean).join(' · ');
+    };
+    const n = doses.filter(d=>d.taken).length;
+    const head = `<div class="care-heading">${icon('pill')}<h2>今日用药</h2>${doses.length ? `<time>${n} / ${doses.length} 已记</time>` : ''}<a class="mini-link" href="#/medications">管理 ${icon('chevron-right')}</a></div>`;
+    return `<section class="card care-drug">${head}
+      ${doses.length ? doses.slice(0,3).map(d=>`<div class="pill-log">
+        <div><strong>${esc(label(d))}</strong><span>${esc(d.amount)} · ${esc(d.time || '每日一次')}</span></div>
+        <button type="button" data-action="toggle-dose" data-dose-key="${esc(d.key)}" aria-pressed="${d.taken}" aria-label="${d.taken?'取消已服记录':'记录为已服'} ${esc(d.medName)} ${esc(d.time)}">${icon('check')}${d.taken?'已记录':'记已服'}</button>
+      </div>`).join('') + `<p>${doses.length>3?'更多用药请到管理页查看。':'服后再打卡，未打卡不代表漏服。'}</p>` :
+      `<p>今天没有需要打卡的计划。</p>${button('new-med','添加用药',{size:'sm',icon:'plus'})}`}
+    </section>`;
   }
 
   function buildHrSpark(days) {
@@ -563,7 +455,7 @@
   function renderDailyWidget() {
     const entry = M.latestDaily(state);
     const isToday = entry && entry.date === todayKey();
-    const head = cardHeader('今日状态', '', `<button type="button" class="mini-link as-button" data-action="new-daily">${isToday ? '更新' : '打卡'}</button>`, 'activity');
+    const head = cardHeader('今日状态', '', `<button type="button" class="mini-link as-button" data-action="daily-history">历史与补记 ${icon('chevron-right')}</button>`, 'activity');
 
     if (!isToday) {
       return `
@@ -572,7 +464,7 @@
           <div class="daily-empty">
             <div class="daily-prompt-icon">${icon('activity')}</div>
             <h3>今天感觉怎么样？</h3>
-            <p>花 1 分钟记录心率、体重和身体感受。<br>比单次数字更有价值的，是连续的变化。</p>
+            <p>可单独记录心率、体重或身体感受。</p>
             ${button('new-daily', '开始今日打卡', { variant: 'primary', size: 'sm', icon: 'plus' })}
           </div>
           <div class="daily-footer-note">${entry ? `上次记录：${esc(relativeDate(entry.date))}` : '还没有每日状态记录'}</div>
@@ -669,9 +561,9 @@
             const summary = M.corePanelSummary(record);
             const metricLabel = PRIMARY_INDICATORS
               .filter((key) => M.getEntry(record, key))
-              .map((key) => `${key} ${U.formatNumber(M.getValue(record, key), key)}`)
+              .map((key) => `${key} ${U.formatEntry(M.getEntry(record, key), key)}`)
               .join('，');
-            const resultLabel = !summary.total ? '无核心指标' : summary.out > 0 ? `${summary.out} 项核心指标偏离参考范围` : '核心指标在参考范围内';
+            const resultLabel = !summary.total ? '无核心指标' : summary.out > 0 ? `${summary.out} 项核心指标偏离参考范围` : summary.uncertain ? '待核对' : '已测核心指标在参考范围内';
             return `
               <button type="button" class="lab-table-row" data-action="open-record" data-id="${esc(record.id)}" aria-label="${esc(`${pageDateLabel(record.date)}，${record.hospital || '未填写医院'}，${metricLabel || '未填核心指标'}，${resultLabel}。打开检查详情`)}">
                 <span class="lab-date-cell">
@@ -683,11 +575,11 @@
                   <small>${esc(relativeDate(record.date))}</small>
                 </span>
                 ${PRIMARY_INDICATORS.map((key) => {
-                  const value = M.getValue(record, key);
+                  const value = M.getEntry(record, key);
                   const status = M.entryStatus(record, key);
                   return `<span class="lab-number-cell metric-${key}">
                     <span class="cell-mobile-label">${key}</span>
-                    <span class="cell-number">${U.formatNumber(value, key)}<i class="status-dot tone-${toneForStatus(status)}"></i></span>
+                    <span class="cell-number">${esc(U.formatEntry(value, key))}<i class="status-dot tone-${toneForStatus(status)}"></i></span>
                   </span>`;
                 }).join('')}
                 <span class="lab-result-cell">${coreResultPill(summary)}</span>
@@ -701,15 +593,35 @@
   /* ------------------------------------------------------------------------
      TRENDS PAGE
      ------------------------------------------------------------------------ */
+  function labDelta(key, current, previous) {
+    if (!previous) return '<span class="delta-empty">首次记录</span>';
+    const delta = M.compareEntries(current, previous, key);
+    if (delta === null) return '<span class="delta-empty" title="含检出限、同日检查、医院或参考范围不同，暂不计算差值">不比较</span>';
+    return deltaMarkup(key, delta, 0, INDICATORS[key].unit);
+  }
+
   function renderTrends() {
     if (!INDICATORS[trendState.indicator]) trendState.indicator = 'TSH';
+    // An antibody-only history should open on an actual result. Respect
+    // subsequent explicit choices, including empty time windows and tests.
+    if (!trendState.initialized && state.records.length) {
+      if (!state.records.some((record) => M.getEntry(record, trendState.indicator))) {
+        trendState.indicator = INDICATOR_ORDER.find((candidate) =>
+          state.records.some((record) => M.getEntry(record, candidate))) || 'TSH';
+      }
+      if (!M.seriesFor(state, trendState.indicator, trendState.days).length) trendState.days = 0;
+      trendState.initialized = true;
+    }
     const key = trendState.indicator;
     const meta = INDICATORS[key];
     const allPoints = M.seriesFor(state, key, 0);
     const points = M.seriesFor(state, key, trendState.days || 0);
     const latestPoint = points[points.length - 1] || null;
     const previousPoint = points.length > 1 ? points[points.length - 2] : null;
-    const latestAllRecord = M.latestRecord(state);
+    const latestAllRecord = M.latestCoreRecord(state) || M.latestRecord(state);
+    const limited = points.some((point) => point.op);
+    const mixedRanges = points.some((point) => !M.sameReference(point, latestPoint, key));
+    const separated = points.some((point, i) => i && !points[i - 1].op && !point.op && M.compareEntries(point, points[i - 1], key) === null);
     const primaryTabs = PRIMARY_INDICATORS.map((tabKey) => {
       const tabMeta = INDICATORS[tabKey];
       return `<button type="button" class="indicator-tab ${tabKey === key ? 'is-active' : ''}" data-action="set-indicator" data-key="${tabKey}" aria-pressed="${tabKey === key}">
@@ -719,7 +631,8 @@
     const extraActive = !PRIMARY_INDICATORS.includes(key)
       ? `<button type="button" class="indicator-tab is-active" data-action="set-indicator" data-key="${key}" aria-pressed="true"><span class="indicator-dot" style="--tab-color:${meta.color}"></span>${key}</button>` : '';
     const moreOptions = INDICATOR_ORDER.filter((optionKey) => !PRIMARY_INDICATORS.includes(optionKey)).map((optionKey) => {
-      return `<option value="${optionKey}" ${optionKey === key ? 'selected' : ''}>${optionKey} · ${INDICATORS[optionKey].name}</option>`;
+      const n = state.records.filter((record) => M.getEntry(record, optionKey)).length;
+      return `<option value="${optionKey}" ${optionKey === key ? 'selected' : ''}>${optionKey} · ${INDICATORS[optionKey].name}（${n} 次）</option>`;
     }).join('');
     const rangeButtons = [
       { days: 90, label: '3 个月' },
@@ -731,12 +644,12 @@
     const changeText = (() => {
       if (!latestPoint) return '<span class="muted">此时段内没有记录</span>';
       if (!previousPoint) return '<span class="muted">时段内首次记录</span>';
-      return deltaMarkup(key, latestPoint.value, previousPoint.value, meta.unit);
+      return labDelta(key, latestPoint, previousPoint);
     })();
     const head = pageHead({
       eyebrow: `指标趋势 · ${U.formatDate(todayKey(), { year: true })}`,
       title: '指标趋势',
-      subtitle: '把每一次复查连成线。参考范围以你的化验单为准，治疗目标由医生判断。',
+      subtitle: '每次检查按当时的参考范围标注，治疗目标请与医生确认。',
       actions: button('new-lab', '记录化验', { variant: 'primary', icon: 'plus' })
     });
 
@@ -773,7 +686,7 @@
             </div>
             <div class="chart-highlight">
               <span class="chart-highlight-label">最新</span>
-              <strong class="chart-highlight-value">${latestPoint ? U.formatNumber(latestPoint.value, key) : '—'}<span>${esc(meta.unit)}</span></strong>
+              <strong class="chart-highlight-value">${latestPoint ? esc(U.formatEntry(latestPoint, key)) : '—'}<span>${esc(meta.unit)}</span></strong>
               ${latestPoint ? statusPill(latestPoint.status, key) : ''}
               <span class="chart-highlight-meta">${latestPoint ? `记于 ${esc(relativeDate(latestPoint.date))} · ${changeText}` : (allPoints.length ? '所选时间范围内暂无记录，试试更长时间范围' : '等待第一次记录')}</span>
             </div>
@@ -787,8 +700,9 @@
                 </div>`}
             ${points.length ? `
               <div class="chart-notes-row">
-                <span>${icon('info')}参考范围：${U.formatRange(latestPoint.low, latestPoint.high, key)} ${esc(meta.unit)}</span>
+                <span>${icon('info')}最近参考范围 ${esc(U.formatEntryRange(latestPoint, key))} ${esc(meta.unit)}</span>
                 <span>点击数据点可回看化验单</span>
+                ${limited || mixedRanges || separated ? `<p class="lab-chart-note">${limited ? '三角形标记报告中的界限，尖端指向实际值所在一侧。' : ''}${mixedRanges ? '参考色带按各次报告分段显示。' : ''}${separated ? '同日检查、医院或范围不同时不连线。' : ''}</p>` : ''}
               </div>` : ''}
             <div class="chart-explainer">
               <span class="chart-explainer-mark">i</span>
@@ -809,10 +723,11 @@
   }
 
   function renderLatestPanelCard(record) {
-    const entries = PRIMARY_INDICATORS.filter((key) => M.getEntry(record, key));
+    const core = PRIMARY_INDICATORS.filter((key) => M.getEntry(record, key));
+    const entries = core.length ? core : INDICATOR_ORDER.filter((key) => M.getEntry(record, key)).slice(0, 3);
     return `
       <section class="card latest-panel-card">
-        ${cardHeader('最近甲功', '', `<button type="button" class="mini-link as-button" data-action="open-record" data-id="${esc(record.id)}">化验单 ${icon('chevron-right')}</button>`, 'activity')}
+        ${cardHeader(core.length ? '最近甲功' : '最近检查', '', `<button type="button" class="mini-link as-button" data-action="open-record" data-id="${esc(record.id)}">化验单 ${icon('chevron-right')}</button>`, 'activity')}
         <div class="latest-panel-date"><span>${esc(pageDateLabel(record.date))}</span><span>${esc(record.hospital || '未填写医院')}</span></div>
         <div class="panel-rows">
           ${entries.length ? entries.map((key) => {
@@ -824,10 +739,10 @@
               <div class="panel-row">
                 <div class="panel-row-top">
                   <span class="panel-name"><strong>${key}</strong><span>${esc(meta.name)}</span></span>
-                  <span class="panel-reading">${U.formatNumber(value, key)}<small>${esc(meta.unit)}</small></span>
+                  <span class="panel-reading">${esc(U.formatEntry(M.getEntry(record, key), key))}<small>${esc(meta.unit)}</small></span>
                 </div>
-                ${rangeTrack(value, ref.low, ref.high, key)}
-                <div class="panel-row-bottom">${statusPill(status, key)}<span class="panel-ref">参考 ${U.formatRange(ref.low, ref.high, key)}</span></div>
+                ${M.getEntry(record, key).op ? '' : rangeTrack(value, ref.low, ref.high, key, ref)}
+                <div class="panel-row-bottom">${statusPill(status, key)}<span class="panel-ref">参考 ${esc(U.formatEntryRange(ref, key))}</span></div>
               </div>`;
           }).join('') : `<p class="muted">这次记录没有包含 TSH、FT4 或 FT3。</p>`}
         </div>
@@ -835,7 +750,7 @@
       </section>`;
   }
 
-  function rangeTrack(value, low, high, key) {
+  function rangeTrack(value, low, high, key, options) {
     const numericValue = Number(value);
     const numericLow = Number(low);
     const numericHigh = Number(high);
@@ -850,7 +765,7 @@
     const bandLeft = U.clamp(((numericLow - min) / span) * 100, 0, 100);
     const bandWidth = U.clamp(((numericHigh - numericLow) / span) * 100, 1, 100 - bandLeft);
     const pin = U.clamp(((numericValue - min) / span) * 100, 1.5, 98.5);
-    const status = M.getStatus(numericValue, numericLow, numericHigh);
+    const status = M.getStatus(numericValue, numericLow, numericHigh, options);
     return `
       <div class="range-track tone-${toneForStatus(status)}" aria-hidden="true">
         <span class="range-track-base"></span>
@@ -867,7 +782,9 @@
     const inRange = points.filter((point) => point.status === 'in-range').length;
     const first = points[0] || null;
     const last = points[points.length - 1] || null;
-    const periodChange = first && last && first !== last ? last.value - first.value : null;
+    const uncertain = points.filter((point) => point.status === 'unknown').length;
+    const periodChange = points.length > 1 && points.slice(1).every((point, i) => M.compareEntries(point, points[i], key) !== null)
+      ? M.compareEntries(last, first, key) : null;
     const ref = last || allPoints[allPoints.length - 1];
     return `
       <div class="trend-facts">
@@ -875,14 +792,14 @@
           <span>所选时段记录</span><strong>${points.length}<small>次</small></strong>
         </div>
         <div class="trend-fact">
-          <span>所选时段参考内</span><strong>${points.length ? `${inRange}<small>/ ${points.length} 次</small>` : '—'}</strong>
+          <span>参考内${uncertain ? `（另 ${uncertain} 次待核对）` : ''}</span><strong>${points.length > uncertain ? `${inRange}<small>/ ${points.length - uncertain} 次</small>` : '—'}</strong>
         </div>
         <div class="trend-fact">
           <span>时段内变化</span>
-          <strong class="trend-fact-change">${periodChange === null ? '—' : `${periodChange > 0 ? '↑' : periodChange < 0 ? '↓' : '→'} ${U.formatNumber(Math.abs(periodChange), key)}`}<small>${periodChange === null ? '' : esc(meta.unit)}</small></strong>
+          <strong class="trend-fact-change">${periodChange === null ? '—' : `${periodChange > 0 ? '↑' : periodChange < 0 ? '↓' : '→'} ${esc(U.formatEntry({ value: Math.abs(periodChange) }, key))}`}<small>${periodChange === null ? '' : esc(meta.unit)}</small></strong>
         </div>
       </div>
-      <div class="trend-ref-note"><span>本次参考范围</span><strong>${U.formatRange(ref.low, ref.high, key)} ${esc(meta.unit)}</strong></div>`;
+      <div class="trend-ref-note"><span>最近参考范围</span><strong>${esc(U.formatEntryRange(ref, key))} ${esc(meta.unit)}</strong></div>`;
   }
 
   function renderIndicatorHistory(key, meta) {
@@ -893,24 +810,24 @@
         ${emptyBlock({ icon: 'trend', title: '这个指标还没有记录', text: '下次化验后，把这一项一起记下来。', compact: true })}
       </section>`;
     }
-    const rows = records.slice(0, 12);
+    const rows = records;
     return `
       <section class="card indicator-history">
         ${cardHeader(`${meta.short} 历史记录`, `${records.length} 次`, `<a class="mini-link" href="#/records">全部检查 ${icon('arrow-right')}</a>`, 'records')}
         <div class="history-table" aria-label="${esc(meta.name)}历史记录">
           <div class="history-head" aria-hidden="true"><span>检查日期</span><span>结果</span><span>参考范围</span><span>状态</span><span>较上次</span></div>
           ${rows.map((record, index) => {
-            const value = M.getValue(record, key);
+            const entry = M.getEntry(record, key);
             const status = M.entryStatus(record, key);
-            const ref = M.getReference(record, key);
-            const previous = rows[index + 1] ? M.getValue(rows[index + 1], key) : null;
+            const value = U.formatEntry(entry, key);
+            const range = U.formatEntryRange(entry, key);
             return `
-              <button type="button" class="history-row" data-action="open-record" data-id="${esc(record.id)}" aria-label="${esc(`${pageDateLabel(record.date)}，${record.hospital || '未填写医院'}，${key} ${U.formatNumber(value, key)} ${meta.unit}，参考 ${U.formatRange(ref.low, ref.high, key)}，${M.statusCopy(status, key)}。打开检查详情`)}">
+              <button type="button" class="history-row" data-action="open-record" data-id="${esc(record.id)}" aria-label="${esc(`${pageDateLabel(record.date)}，${record.hospital || '未填写医院'}，${key} ${value} ${meta.unit}，参考 ${range}，${M.statusCopy(status, key)}。打开检查详情`)}">
                 <span class="history-date"><strong>${esc(pageDateLabel(record.date))}</strong><small>${esc(record.hospital || '未填写医院')}</small></span>
-                <span class="history-value">${U.formatNumber(value, key)}<small>${esc(meta.unit)}</small></span>
-                <span class="history-ref">${U.formatRange(ref.low, ref.high, key)}</span>
+                <span class="history-value">${esc(value)}<small>${esc(meta.unit)}</small></span>
+                <span class="history-ref">${esc(range)}</span>
                 <span>${statusPill(status, key)}</span>
-                <span class="history-delta">${deltaMarkup(key, value, previous, meta.unit)}</span>
+                <span class="history-delta">${labDelta(key, record, records[index + 1])}</span>
               </button>`;
           }).join('')}
         </div>
@@ -920,26 +837,26 @@
   /* ------------------------------------------------------------------------
      RECORDS PAGE
      ------------------------------------------------------------------------ */
+  function hasLabDeviation(record) {
+    return INDICATOR_ORDER.some((key) =>
+      M.getEntry(record, key) && ['high', 'low'].includes(M.entryStatus(record, key)));
+  }
+
   function recordMatches(record) {
     const query = recordFilters.query.trim().toLowerCase();
-    if (recordFilters.onlyAbnormal) {
-      const hasAbnormal = INDICATOR_ORDER.some((key) => {
-        if (!M.getEntry(record, key)) return false;
-        return M.entryStatus(record, key) !== 'in-range';
-      });
-      if (!hasAbnormal) return false;
-    }
+    if (recordFilters.onlyAbnormal && !hasLabDeviation(record)) return false;
     if (!query) return true;
     const haystack = [
       record.hospital, record.doctor, record.note, record.date,
-      ...INDICATOR_ORDER.map((key) => [key, INDICATORS[key].name, M.getValue(record, key)].join(' '))
+      ...INDICATOR_ORDER.filter((key) => M.getEntry(record, key)).map((key) =>
+        [key, INDICATORS[key].name, M.getValue(record, key), U.formatEntry(M.getEntry(record, key), key)].join(' '))
     ].join(' ').toLowerCase();
     return haystack.includes(query);
   }
 
   function renderRecords() {
     const all = M.sortedRecords(state, false);
-    const abnormalCount = all.filter((record) => INDICATOR_ORDER.some((key) => M.getEntry(record, key) && M.entryStatus(record, key) !== 'in-range')).length;
+    const abnormalCount = all.filter(hasLabDeviation).length;
     const head = pageHead({
       eyebrow: '检查记录 · 甲功档案',
       title: '检查记录',
@@ -994,7 +911,9 @@
   function renderRecordCard(record) {
     const summary = M.corePanelSummary(record);
     const entryCount = Object.keys(record.panel || {}).length;
-    const optionalEntries = INDICATOR_ORDER.filter((key) => !PRIMARY_INDICATORS.includes(key) && M.getEntry(record, key)).slice(0, 6);
+    const allExtras = INDICATOR_ORDER.filter((key) => !PRIMARY_INDICATORS.includes(key) && M.getEntry(record, key));
+    const mainEntries = summary.total ? PRIMARY_INDICATORS : allExtras.splice(0, 3);
+    const optionalEntries = allExtras.slice(0, 6);
     const note = record.note ? esc(record.note) : '';
     return `
       <button type="button" class="record-card" data-action="open-record" data-id="${esc(record.id)}">
@@ -1010,13 +929,12 @@
             ${coreResultPill(summary)}
           </span>
           <span class="record-metrics">
-            ${PRIMARY_INDICATORS.map((key) => {
+            ${mainEntries.map((key) => {
               const has = Boolean(M.getEntry(record, key));
-              const value = M.getValue(record, key);
               const status = M.entryStatus(record, key);
               return `<span class="record-metric ${has ? '' : 'is-empty'}">
                 <span class="record-metric-label">${key}</span>
-                <strong>${has ? U.formatNumber(value, key) : '—'}</strong>
+                <strong>${esc(U.formatEntry(M.getEntry(record, key), key))}</strong>
                 ${has ? `<i class="status-dot tone-${toneForStatus(status)}" title="${esc(M.statusCopy(status, key))}"></i>` : ''}
               </span>`;
             }).join('')}
@@ -1026,10 +944,10 @@
             ${optionalEntries.map((key) => {
               const status = M.entryStatus(record, key);
               return `<span class="extra-indicator tone-${toneForStatus(status)}" title="${esc(INDICATORS[key].name)} · ${esc(M.statusCopy(status, key))}">
-                <span>${key}</span><strong>${U.formatNumber(M.getValue(record, key), key)}</strong><i class="status-dot"></i>
+                <span>${key}</span><strong>${esc(U.formatEntry(M.getEntry(record, key), key))}</strong><i class="status-dot"></i>
               </span>`;
             }).join('')}
-            ${entryCount - PRIMARY_INDICATORS.filter((key) => M.getEntry(record, key)).length > optionalEntries.length ? `<span class="extra-more">+${entryCount - PRIMARY_INDICATORS.filter((key) => M.getEntry(record, key)).length - optionalEntries.length}</span>` : ''}
+            ${allExtras.length > optionalEntries.length ? `<span class="extra-more">+${allExtras.length - optionalEntries.length}</span>` : ''}
           </span>` : ''}
           ${note ? `<span class="record-note">${note}</span>` : ''}
         </span>
@@ -1042,12 +960,11 @@
      ------------------------------------------------------------------------ */
   function safetyBanner() {
     return `
-      <section class="safety-callout" aria-label="用药安全提醒">
+      <section class="safety-callout wb-med-alert" aria-label="用药安全提醒">
         <div class="safety-callout-icon">${icon('alert')}</div>
         <div class="safety-callout-copy">
-          <span class="safety-kicker">用药安全提醒</span>
-          <h2>出现发热、咽痛、黄疸或广泛皮疹，不要等下次复查。</h2>
-          <p>服用抗甲状腺药物期间，这些可能是需要尽快评估的信号。请尽快联系医生或前往急诊，并告诉医生你正在使用的药物；是否调整用药请遵医嘱。</p>
+          <h2>服抗甲状腺药期间出现发热、咽痛或口腔溃疡</h2>
+          <p>出现任一项就暂停抗甲状腺药，立即就医查血常规和白细胞分类，关注中性粒细胞绝对计数。医生确认安全后再恢复用药。黄疸、尿色明显加深或广泛皮疹也需立即就医。</p>
         </div>
         <a class="safety-callout-link" href="#/learn">查看应对要点 ${icon('arrow-right')}</a>
       </section>`;
@@ -1056,9 +973,9 @@
   function renderMedications() {
     const doses = M.dosesForDate(state, todayKey());
     const head = pageHead({
-      eyebrow: '用药与安全 · 医嘱优先',
+      eyebrow: '按医嘱记录',
       title: '用药与安全',
-      subtitle: '记录药物与服药情况，留意需要及时就医的安全信号。这里不会给出剂量建议。',
+      subtitle: '服药后打卡，复诊时回看每次方案变化和检查结果。',
       actions: button('new-med', '添加药物', { variant: 'primary', icon: 'plus' })
     });
     return `
@@ -1071,8 +988,8 @@
         </div>
         <section class="med-section">
           <div class="section-heading">
-            <div><span class="section-kicker">MEDICATION PLAN</span><h2>用药计划</h2></div>
-            <span class="section-meta">${(state.medications || []).filter((med) => med.active !== false).length} 种在用</span>
+            <h2>用药计划</h2>
+            ${button('new-med-history', '补记历史', { icon: 'calendar', size: 'sm' })}
           </div>
           ${renderMedicationCards()}
         </section>
@@ -1080,126 +997,198 @@
       </div>`;
   }
 
+  function doseDescription(dose) {
+    return [dose.medName, dose.amount, dose.time || '每日一次'].filter(Boolean).join(' · ');
+  }
+
   function renderMedicationSchedule(doses) {
     const taken = doses.filter((dose) => dose.taken).length;
-    const allDone = doses.length > 0 && taken === doses.length;
+    const allDone = doses.length && taken === doses.length;
     return `
       <section class="card schedule-card">
         ${cardHeader('今日服药', `${U.formatMonthDay(todayKey())} · ${U.weekdayCN(todayKey())}`, '', 'clock')}
         ${doses.length ? `
           <div class="schedule-summary">
             <div class="schedule-progress-copy">
-              <strong>${taken}<span> / ${doses.length}</span></strong>
-              <p>${allDone ? '今天的用药已全部打卡' : '已完成今天的用药记录'}</p>
+              <strong>${taken}<span> / ${doses.length} 次</span></strong>
+              <p>${allDone ? '今日已全部打卡' : '今日已打卡'}</p>
             </div>
-            <div class="schedule-bar"><span style="width:${Math.round((taken / doses.length) * 100)}%"></span></div>
+            <div class="schedule-bar"><span style="width:${Math.round(taken / doses.length * 100)}%"></span></div>
           </div>
           <div class="schedule-list">
             ${doses.map((dose) => `
               <div class="schedule-item ${dose.taken ? 'is-taken' : ''}">
-                <button type="button" class="dose-check dose-check-large" data-action="toggle-dose" data-dose-key="${esc(dose.key)}" aria-label="${dose.taken ? '取消记录' : '记录为已服'} ${esc(dose.medName)} ${esc(dose.time)}" aria-pressed="${dose.taken}">${icon('check')}</button>
-                <time class="schedule-time">${esc(dose.time)}</time>
+                <button type="button" class="dose-check dose-check-large" data-action="toggle-dose" data-dose-key="${esc(dose.key)}" aria-label="${dose.taken ? '取消打卡' : '记录为已服'} ${esc(doseDescription(dose))}" aria-pressed="${dose.taken}">${icon('check')}</button>
+                ${dose.time ? `<time class="schedule-time">${esc(dose.time)}</time>` : '<span class="schedule-time">每日一次</span>'}
                 <div class="schedule-med">
                   <strong>${esc(dose.medName)}${dose.amount ? `<span>${esc(dose.amount)}</span>` : ''}</strong>
                   <p>${esc(dose.instruction || dose.category || '按医嘱服用')}</p>
                 </div>
-                <span class="schedule-state">${dose.taken ? '已服' : '待服'}</span>
+                <span class="schedule-state">${dose.taken ? '已打卡' : '未打卡'}</span>
               </div>`).join('')}
           </div>
-          <div class="schedule-footnote">${icon('info')} 只记录是否服用，不提示剂量、频次或停药时间。</div>` : `
+          <div class="schedule-footnote">${icon('info')} 仅在确认已服药后勾选。再次点击可撤销记录。</div>` : `
           <div class="schedule-empty">
-            ${emptyBlock({ icon: 'pill', title: '还没有今日用药', text: '按照医嘱添加药物后，就可以在这里打卡。', compact: true, action: button('new-med', '添加药物', { variant: 'secondary', size: 'sm', icon: 'plus' }) })}
+            ${emptyBlock({ icon: 'pill', title: '今天没有打卡任务', text: '历史用药和停药期间不安排打卡。请按现有医嘱服药。', compact: true, action: button('new-med', '添加计划', { variant: 'secondary', size: 'sm', icon: 'plus' }) })}
           </div>`}
       </section>`;
   }
 
   function renderAdherenceCard() {
     const adh = M.adherence(state, 14);
-    const series = M.medLogSeries(state, 14);
-    if (adh.rate === null) {
-      return `
-        <section class="card adherence-card">
-          ${cardHeader('用药打卡', '近 14 天', '', 'trend')}
-          ${emptyBlock({ icon: 'sparkles', title: '还没有足够的打卡记录', text: '服药后点一下勾选，这里的记录会慢慢形成一条连续的轨迹。', compact: true })}
-        </section>`;
-    }
-    const missed = series.filter((item) => item.rate !== null && item.rate < 100).length;
+    const days = M.medLogSeries(state, 14);
+    const today = todayKey();
     return `
       <section class="card adherence-card">
-        ${cardHeader('用药打卡', '近 14 天', '', 'trend')}
-        <div class="adherence-headline">
-          <div><strong>${adh.rate}<span>%</span></strong><p>${adh.taken} / ${adh.scheduled} 次已打卡</p></div>
-          <span class="adherence-badge ${adh.rate >= 90 ? 'good' : adh.rate >= 75 ? 'watch' : 'low'}">${adh.rate >= 90 ? '很稳定' : adh.rate >= 75 ? '可以更好' : '留个心'}</span>
+        ${cardHeader('打卡日历', '近 14 天', '', 'calendar')}
+        <div class="rx-calendar-head">
+          <span>${esc(U.formatMonthDay(days[0].date))} 至今天</span>
+          <strong>${adh.taken ? `已记录 ${adh.taken} 次` : '尚无打卡记录'}</strong>
         </div>
-        <div class="adherence-chart" aria-label="近 14 天每日用药打卡比例">
-          ${series.map((item) => {
-            const rate = item.rate === null ? 0 : item.rate;
-            const isToday = item.date === todayKey();
-            return `<div class="adherence-day ${isToday ? 'is-today' : ''} ${rate < 100 ? 'has-missed' : ''}" title="${esc(U.formatMonthDay(item.date))} · ${item.rate === null ? '无用药记录' : `${item.taken}/${item.scheduled} 次`}">
-              <span class="adherence-bar" style="height:${Math.max(rate, item.rate === null ? 4 : 12)}%"></span>
-              ${isToday ? '<span class="adh-today-dot">今天</span>' : ''}
-            </div>`;
+        <div class="rx-calendar">
+          ${days.map((day) => {
+            const count = M.dosesForDate(state, day.date).length;
+            const label = count ? `已记录 ${day.taken} / ${count} 次` : '没有打卡任务';
+            const title = `${U.formatMonthDay(day.date)} · ${label}`;
+            const tone = !count ? 'none' : day.taken === count ? 'done' : day.taken ? 'some' : 'open';
+            const isToday = today === day.date;
+            return `<button type="button" data-action="review-dose-day" data-id="${day.date}" class="rx-dot rx-${tone}" ${isToday ? 'aria-current="date"' : ''} ${count ? '' : 'disabled'} aria-label="${esc(title)}" title="${esc(title)}">
+              <span>${isToday ? '今' : Number(day.date.slice(-2))}</span>
+              <small>${!count ? '—' : day.taken === count ? icon('check') : `${day.taken}/${count}`}</small>
+            </button>`;
           }).join('')}
         </div>
-        <div class="adherence-days"><span>14 天前</span><span>今天</span></div>
-        <div class="adherence-stats">
-          <div><strong>${missed}</strong><span>天有未打卡</span></div>
-          <div><strong>${series.filter((item) => item.rate === 100).length}</strong><span>天全部完成</span></div>
-        </div>
-        <p class="adherence-note">${icon('info')} 打卡率来自你的手动记录；忘记打卡不等于漏服。如确有不规律服药，请向医生或药师咨询。</p>
+        <p class="adherence-note">${icon('info')} 选择日期可核对或补记。未打卡不代表漏服，横线表示没有打卡任务。</p>
       </section>`;
+  }
+
+  function reviewDoseDay(date) {
+    if (!U.isValidDateKey(date) || date > todayKey()) return;
+    const doses = M.dosesForDate(state, date);
+    if (!doses.length) return;
+    openModal({
+      title: U.formatDate(date) + '的服药记录',
+      subtitle: '勾选已实际服用的项目。若记不清，请保留未记录状态。',
+      className: 'modal-narrow',
+      body: `<form id="rxReview">${doses.map((dose, i) => `
+          <label class="checkbox-field rx-review">
+            <input type="checkbox" name="rx_${i}" ${dose.taken ? 'checked' : ''}>
+            <span class="checkbox-ui">${icon('check')}</span>
+            <span>${esc(doseDescription(dose))}</span>
+          </label>`).join('')}</form>`,
+      footer: `<button type="button" class="btn btn-ghost" data-close-layer>取消</button>
+        <button type="submit" class="btn btn-primary" form="rxReview">保存打卡</button>`,
+      onMount: (layer) => {
+        const form = layer.querySelector('#rxReview');
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          const logs = { ...state.medLogs[date] };
+          doses.forEach((dose, i) => {
+            const checked = form.elements['rx_' + i].checked;
+            if (!checked) delete logs[dose.key];
+            else if (!dose.taken) logs[dose.key] = { at: new Date().toISOString(), backfilled: date !== todayKey() };
+          });
+          if (Object.keys(logs).length) state.medLogs[date] = logs;
+          else delete state.medLogs[date];
+          finishSave('已更新' + U.formatMonthDay(date) + '的打卡记录。');
+        });
+      }
+    });
+  }
+
+  function medicationNameKey(med) {
+    return String(med.name || '').normalize('NFKC').toLowerCase().replace(/\s/g, '');
+  }
+
+  function latestDoseLog(med) {
+    const prefix = med.id + '|';
+    return Object.keys(state.medLogs || {}).filter((day) =>
+      Object.keys(state.medLogs[day]).some((key) => key.startsWith(prefix))
+    ).sort().pop() || '';
+  }
+
+  function regimenPeriod(med) {
+    const start = med.startDate;
+    const end = med.endDate;
+    if (!start && !end) return '起止日期未记录';
+    if (!start) return U.formatDate(end) + ' 前';
+    if (!end) return U.formatDate(start) + (med.active ? ' 起' : ' 起，结束日未记录');
+    const days = U.daysBetween(start, end);
+    if (!days) return U.formatDate(start) + ' 当天结束';
+    if (days === 1) return U.formatDate(start);
+    const last = U.dateKey(U.addDays(end, -1));
+    return `${U.formatDate(start)} - ${U.formatDate(last, { year: last.slice(0, 4) !== start.slice(0, 4) })}`;
   }
 
   function renderMedicationCards() {
     const all = state.medications || [];
-    const active = all.filter((med) => med.active !== false);
-    const inactive = all.filter((med) => med.active === false);
     if (!all.length) {
       return `<section class="card">${emptyBlock({
         icon: 'pill',
-        title: '把医生开具的药物记下来',
-        text: '记录名称、每次剂量与服用时间，方便自己回看，也方便复诊时向医生说明。',
+        title: '还没有用药计划',
+        text: '可按医生开具的方案添加药物，也可以只补记过去的用药经过。',
         action: button('new-med', '添加第一种药物', { variant: 'primary', icon: 'plus' })
       })}</section>`;
     }
+    const today = todayKey();
+    const current = M.currentMedications(state);
+    const future = all.filter((med) => !med.paused && med.startDate > today && (med.active || med.endDate > med.startDate));
+    const visible = new Set([...current, ...future]);
+    const history = all.filter((med) => !visible.has(med))
+      .sort((a, b) => (b.startDate || '').localeCompare(a.startDate || ''));
     const cardFor = (med) => {
-      const times = (med.schedule || []).map((dose) => dose.time).join(' / ');
-      return `
-        <article class="medication-card ${med.active === false ? 'is-inactive' : ''}">
-          <div class="medication-card-top">
-            <span class="med-category">${esc(med.category || '其他药物')}</span>
-            <span class="med-status ${med.active === false ? 'off' : 'on'}">${med.active === false ? '已停用' : '在用'}</span>
+      const isFuture = med.startDate > today;
+      const times = (med.schedule || []).map((d) => d.time || '每天一次，时间未指定').join(' / ');
+      const details = [med.instruction, med.note].filter(Boolean).join(' · ');
+      return `<article class="rx-plan">
+        <div class="rx-plan-body">
+          <div class="rx-plan-identity">
+            <span class="med-status ${isFuture ? 'off' : 'on'}">${isFuture ? '待开始' : '当前医嘱'}</span>
+            <h3>${esc(med.name)}${med.brand ? `<small>${esc(med.brand)}</small>` : ''}</h3>
           </div>
-          <div class="medication-title">
-            <span class="med-letter">${esc(initials(med.name))}</span>
-            <div><h3>${esc(med.name)}</h3>${med.brand ? `<p>${esc(med.brand)}</p>` : ''}</div>
+          <div class="rx-plan-col">
+            <strong>${esc(med.amount || '剂量未记录')}</strong>
+            <span>${esc(times || '无打卡任务')}</span>
           </div>
-          <div class="medication-details">
-            <div><span>每次剂量</span><strong>${esc(med.amount || '以医嘱为准')}</strong></div>
-            <div><span>服药时间</span><strong>${times ? esc(times) : '未设置'}</strong></div>
+          <div class="rx-plan-col">
+            <span>${esc(regimenPeriod(med))}</span>
+            ${details ? `<p>${esc(details)}</p>` : ''}
           </div>
-          ${med.instruction ? `<p class="med-instruction">${esc(med.instruction)}</p>` : ''}
-          <div class="medication-foot">
-            <span>${med.active === false && med.endDate
-              ? `停用于 ${esc(pageDateLabel(med.endDate))}`
-              : med.startDate ? `开始于 ${esc(pageDateLabel(med.startDate))}` : '未记录开始日期'}</span>
-            <div class="med-actions">
-              <button type="button" class="text-button" data-action="edit-med" data-id="${esc(med.id)}">编辑</button>
-              <button type="button" class="text-button ${med.active === false ? '' : 'danger-text'}" data-action="toggle-med-active" data-id="${esc(med.id)}">${med.active === false ? '恢复使用' : '标记停用'}</button>
-            </div>
-          </div>
-        </article>`;
+        </div>
+        <div class="rx-plan-actions">
+          ${!isFuture && med.active ? button('adjust-med', '记录调量', { id: med.id, variant: 'secondary', size: 'sm', icon: 'edit' }) : ''}
+          <button type="button" class="text-button" data-action="edit-med" data-id="${esc(med.id)}">编辑</button>
+          ${!isFuture && med.active ? `<button type="button" class="text-button danger-text" data-action="toggle-med-active" data-id="${esc(med.id)}">登记停用</button>` : ''}
+        </div>
+      </article>`;
     };
-    return `
-      <div class="medication-grid">
-        ${active.map(cardFor).join('')}
-        <button type="button" class="add-medication-card" data-action="new-med">
-          <span>${icon('plus')}</span>
-          <strong>添加药物</strong>
-          <span class="add-medication-note">按医生开具的方案记录</span>
-        </button>
-      </div>
-      ${inactive.length ? `<details class="inactive-meds"><summary>已停用药物 · ${inactive.length} 种 <span>${icon('chevron-down')}</span></summary><div class="medication-grid">${inactive.map(cardFor).join('')}</div></details>` : ''}`;
+    const rowFor = (med) => {
+      const key = medicationNameKey(med);
+      const canResume = !med.paused && !all.some((m) => m !== med && medicationNameKey(m) === key &&
+        (visible.has(m) || (!m.paused && (m.startDate || '') > (med.startDate || ''))));
+      const detail = [med.instruction, med.note].filter(Boolean).join(' · ');
+      return `<li class="rx-history-row ${med.paused ? 'is-paused' : ''}">
+        <div class="rx-history-when">${esc(regimenPeriod(med))}</div>
+        <div class="rx-history-what">
+          <strong>${esc(med.name)}</strong>
+          <span>${esc(med.paused ? '暂停用药' : med.amount || '剂量未记录')}</span>
+          ${detail ? `<p>${esc(detail)}</p>` : ''}
+        </div>
+        <div class="rx-plan-actions">
+          ${canResume ? `<button type="button" class="text-button" data-action="toggle-med-active" data-id="${esc(med.id)}">${med.endDate === today ? '撤销停用' : '登记恢复'}</button>` : ''}
+          <button type="button" class="text-button" data-action="edit-med" data-id="${esc(med.id)}" aria-label="编辑 ${esc(med.name+' '+regimenPeriod(med))}">编辑</button>
+        </div>
+      </li>`;
+    };
+    return `<div class="card rx-plans">
+      ${current.map(cardFor).join('')}
+      ${future.sort((a,b) => a.startDate.localeCompare(b.startDate)).map(cardFor).join('')}
+      ${!visible.size ? '<p class="rx-off">目前没有在用计划。</p>' : ''}
+    </div>${history.length ? `
+      <details class="card inactive-meds rx-history" open>
+        <summary>用药时间线 <span>${history.length} 段历史</span>${icon('chevron-down')}</summary>
+        <ol>${history.map(rowFor).join('')}</ol>
+      </details>` : ''}`;
   }
 
   function renderSafetyMonitor() {
@@ -1210,9 +1199,8 @@
       return record ? {
         key,
         record,
-        value: M.getValue(record, key),
-        status: M.entryStatus(record, key),
-        ref: M.getReference(record, key)
+        entry: M.getEntry(record, key),
+        status: M.entryStatus(record, key)
       } : null;
     });
     return `
@@ -1223,7 +1211,8 @@
             ${found.map((item) => item ? `
               <button type="button" class="safety-metric" data-action="open-record" data-id="${esc(item.record.id)}">
                 <span class="safety-metric-label">${item.key}<small>${esc(INDICATORS[item.key].name)}</small></span>
-                <strong>${U.formatNumber(item.value, item.key)}<small>${esc(INDICATORS[item.key].unit)}</small></strong>
+                <strong>${esc(U.formatEntry(item.entry, item.key))}<small>${esc(INDICATORS[item.key].unit)}</small></strong>
+                <span class="rx-reference">参考范围 ${esc(U.formatEntryRange(item.entry, item.key))}</span>
                 <span class="safety-metric-foot">${statusPill(item.status, item.key)}<span>${esc(pageDateLabel(item.record.date))}</span></span>
               </button>` : `
               <div class="safety-metric is-empty">
@@ -1349,6 +1338,7 @@
           <div class="prep-panel prep-panel-empty"><strong>复查准备</strong><p>可以在编辑复查时添加准备事项。</p></div>`}
         ${visit.notes ? `<div class="visit-note-callout">${icon('info')}<p>${nl2br(visit.notes)}</p></div>` : ''}
         <div class="upcoming-foot">
+          ${button('journey-ics', '导出日历', {id:visit.id, icon:'download', size:'sm'})}
           <span class="subtle-note">${icon('shield')}如出现明显不适，请提前联系医生，不必等到预约日。</span>
           <button type="button" class="btn btn-secondary btn-sm" data-action="edit-visit" data-id="${esc(visit.id)}">编辑复查安排</button>
         </div>
@@ -1392,22 +1382,45 @@
   /* ------------------------------------------------------------------------
      VISIT SUMMARY / PRINT PAGE
      ------------------------------------------------------------------------ */
+  function recentCoreLabs() {
+    return M.sortedRecords(state, false).filter((item) => M.corePanelSummary(item).total > 0).slice(0, 5).reverse();
+  }
+
+  function summaryChartKeys() {
+    const available = INDICATOR_ORDER.filter((key) => state.records.some((item) => M.getEntry(item, key)));
+    return available.length ? available.slice(0, 3) : PRIMARY_INDICATORS;
+  }
+
+  function additionalLabLines() {
+    return C.OPTIONAL_GROUPS.flatMap((group) => {
+      const items = group.keys.flatMap((key) => {
+        const record = M.recordsWithIndicator(state, key)[0];
+        if (!record) return [];
+        const entry = M.getEntry(record, key);
+        const status = M.statusCopy(M.entryStatus(record, key), key);
+        return [`${key} ${U.formatEntry(entry, key)} ${entry.unit}（${record.date}，参考 ${U.formatEntryRange(entry, key)}，${status}）`];
+      });
+      return items.length ? [`${group.title} · ${items.join(' ｜ ')}`] : [];
+    });
+  }
+
   function renderSummary() {
-    const latest = M.latestRecord(state);
-    const recentRecords = M.sortedRecords(state, false).slice(0, 5).reverse();
+    const latest = M.latestCoreRecord(state);
+    const recentRecords = recentCoreLabs();
+    const extraLabs = additionalLabLines();
     const profile = state.profile || {};
     const age = M.age(profile);
-    const activeMeds = (state.medications || []).filter((med) => med.active !== false);
+    const activeMeds = M.currentMedications(state);
     const dailySummary = buildDailySummary();
     const latestSafetyRefs = PRIMARY_INDICATORS.map((key) => {
       if (!latest || !M.getEntry(latest, key)) return null;
       const ref = M.getReference(latest, key);
-      return `${key} ${U.formatRange(ref.low, ref.high, key)} ${INDICATORS[key].unit}`;
+      return `${key} ${U.formatEntryRange(ref, key)} ${INDICATORS[key].unit}`;
     }).filter(Boolean);
     const head = pageHead({
       eyebrow: '就诊沟通材料 · 本机生成',
       title: '就诊摘要',
-      subtitle: '把最近的化验、用药与身体变化放在一页，方便和医生沟通。它不能替代病历或诊断。',
+      subtitle: '汇总甲功、抗体、用药调整和重要病史。打印或复制前，请核对内容。',
       actions: `
         <a class="btn btn-secondary" href="#/visits">${icon('calendar')}返回复查</a>
         <button type="button" class="btn btn-secondary" data-action="edit-summary-questions">${icon('edit')}编辑问题</button>
@@ -1428,18 +1441,18 @@
             <div class="report-title"><span>甲亢随访</span><h1>就诊沟通摘要</h1><p>生成于 ${U.formatDate(todayKey(), { year: true })} ${U.weekdayCN(todayKey())}</p></div>
           </header>
           <section class="report-patient">
-            <div><span>姓名</span><strong>${esc(profile.name || '未填写')}</strong></div>
+            <div><span>姓名</span><strong>${esc(profile.name || '________')}</strong></div>
             <div><span>性别 / 年龄</span><strong>${esc(profile.sex || '—')}${age ? ` / ${age} 岁` : ''}</strong></div>
             <div><span>诊断</span><strong>${esc(profile.diagnosis || '未填写')}</strong></div>
-            <div><span>确诊时间</span><strong>${profile.diagnosedAt ? esc(pageDateLabel(profile.diagnosedAt)) : '未填写'}</strong></div>
-            <div class="wide"><span>随访医院 / 医生</span><strong>${esc(profile.hospital || '未填写')}${profile.doctor ? ` · ${esc(profile.doctor)}` : ''}</strong></div>
+            <div><span>确诊时间</span><strong>${profile.diagnosedAt ? esc(U.formatDate(profile.diagnosedAt)) : '未填写'}</strong></div>
+            ${profile.hospital || profile.doctor ? `<div class="wide"><span>随访医院 / 医生</span><strong>${esc([profile.hospital,profile.doctor].filter(Boolean).join(' · '))}</strong></div>` : ''}
           </section>
 
           <section class="report-section">
             <div class="report-section-head"><span class="report-number">01</span><h2>近期甲功</h2><span>最近 ${recentRecords.length} 次记录</span></div>
             ${recentRecords.length ? `
               <table class="report-table">
-                <thead><tr><th>检查日期</th>${PRIMARY_INDICATORS.map((key) => `<th>${key}<small>${esc(INDICATORS[key].unit)}</small></th>`).join('')}<th>TRAb</th><th>结果</th></tr></thead>
+                <thead><tr><th>检查日期</th>${PRIMARY_INDICATORS.map((key) => `<th>${key}<small>${esc(INDICATORS[key].unit)}</small></th>`).join('')}<th>已测结果</th></tr></thead>
                 <tbody>
                   ${recentRecords.map((record) => {
                     const summary = M.corePanelSummary(record);
@@ -1448,23 +1461,26 @@
                       ${PRIMARY_INDICATORS.map((key) => {
                         if (!M.getEntry(record, key)) return '<td class="empty-cell">—</td>';
                         const status = M.entryStatus(record, key);
-                        return `<td class="report-value tone-${toneForStatus(status)}">${U.formatNumber(M.getValue(record, key), key)}<span class="print-dot"></span></td>`;
+                        const entry = M.getEntry(record, key);
+                        const different = !M.sameReference(entry, M.getEntry(latest, key), key);
+                        const symbol = status === 'high' ? ' ↑' : status === 'low' ? ' ↓' : status === 'unknown' ? ' ?' : '';
+                        return `<td class="report-value tone-${toneForStatus(status)}">${esc(U.formatEntry(entry, key))}${symbol}${different ? `<small>参考 ${esc(U.formatEntryRange(entry, key))}</small>` : ''}</td>`;
                       }).join('')}
-                      <td>${M.getValue(record, 'TRAb') !== null ? U.formatNumber(M.getValue(record, 'TRAb'), 'TRAb') : '—'}</td>
-                      <td>${summary.total === 0
-                        ? '<span class="print-status neutral">无核心指标</span>'
+                      <td>${summary.uncertain && !summary.out
+                        ? '<span class="print-status neutral">待核对</span>'
                         : `<span class="print-status ${summary.out > 0 ? 'watch' : 'good'}">${summary.out > 0 ? `${summary.out} 项偏离` : '参考内'}</span>`}</td>
                     </tr>`;
                   }).join('')}
                 </tbody>
               </table>
-              <p class="report-note">参考范围（最近一次录入）：${latestSafetyRefs.length ? esc(latestSafetyRefs.join('；')) : '未记录'}。不同实验室的检测方法与参考范围不同，跨实验室结果不宜直接比较。</p>` : `<p class="report-empty">尚无甲功检查记录。</p>`}
+              <p class="report-note">最近甲功参考范围 ${esc(latestSafetyRefs.join('；'))}。其余按当次报告标注，↑ 偏高，↓ 偏低，? 无法判断。</p>` : `<p class="report-empty">尚无甲功检查记录（TSH、FT4 或 FT3）。</p>`}
+            ${extraLabs.length ? `<div class="report-extra-labs"><strong>其他项目最近结果</strong>${extraLabs.map((line) => `<p>${esc(line)}</p>`).join('')}</div>` : ''}
           </section>
 
           <section class="report-section">
-            <div class="report-section-head"><span class="report-number">02</span><h2>指标趋势</h2><span>数据来自患者自行记录</span></div>
+            <div class="report-section-head"><span class="report-number">02</span><h2>指标趋势</h2><span>三角形表示报告仅给出界限</span></div>
             <div class="report-charts">
-              ${PRIMARY_INDICATORS.map((key) => `
+              ${summaryChartKeys().map((key) => `
                 <div class="report-chart">
                   <div class="report-chart-head"><strong>${key}</strong><span>${esc(INDICATORS[key].name)}</span></div>
                   <div class="report-chart-canvas" data-summary-chart="${key}"></div>
@@ -1478,7 +1494,7 @@
               ${activeMeds.length ? `<div class="report-med-list">${activeMeds.map((med) => `
                 <div class="report-med">
                   <div><strong>${esc(med.name)}</strong>${med.brand ? `<span>${esc(med.brand)}</span>` : ''}</div>
-                  <p>${esc(med.amount || '剂量以医嘱为准')} · ${(med.schedule || []).map((dose) => esc(dose.time)).join(' / ') || '时间未记录'}</p>
+                  <p>${esc(med.amount || '剂量以医嘱为准')} · ${(med.schedule || []).map((dose) => esc(dose.time || '每日一次，时间未定')).join(' / ') || '未安排打卡'}</p>
                   ${med.instruction ? `<small>${esc(med.instruction)}</small>` : ''}
                 </div>`).join('')}</div>` : '<p class="report-empty">暂无用药记录。</p>'}
             </section>
@@ -1490,21 +1506,22 @@
                   <div><span>体重变化</span><strong>${dailySummary.weightChange !== null ? `${dailySummary.weightChange > 0 ? '+' : ''}${dailySummary.weightChange.toFixed(1)} <small>kg</small>` : '—'}</strong></div>
                   <div><span>打卡天数</span><strong>${dailySummary.count} <small>天</small></strong></div>
                 </div>
-                <p class="report-body-text"><strong>主要感受：</strong>${dailySummary.symptoms.length ? esc(dailySummary.symptoms.join('、')) : '近期记录无明显不适'}。</p>
+                <p class="report-body-text"><strong>主要感受：</strong>${dailySummary.symptoms.length ? esc(dailySummary.symptoms.join('、')) : '未记录具体症状'}。</p>
                 ${dailySummary.flags.length ? `<p class="report-alert">${icon('alert')}近期记录到：${esc([...new Set(dailySummary.flags)].join('、'))}。请向医生说明。</p>` : ''}
               ` : '<p class="report-empty">近 30 天没有每日状态记录。</p>'}
             </section>
           </div>
 
+          ${journey.summary()}
           <section class="report-section report-questions">
-            <div class="report-section-head"><span class="report-number">05</span><h2>想和医生讨论的问题</h2><span>由患者填写</span></div>
+            <div class="report-section-head"><span class="report-number">06</span><h2>想和医生讨论的问题</h2><span>由患者填写</span></div>
             ${profile.summaryQuestions ? `<div class="report-question-text">${nl2br(profile.summaryQuestions)}</div>` : `<p class="report-empty">还没有填写。可在上方「编辑问题」中补充。</p>`}
           </section>
 
           <footer class="report-footer">
             <div>
               <strong>阅读说明</strong>
-              <p>本摘要由患者自行录入的数据自动生成，仅用于就诊沟通，不作为诊断、处方或调整治疗的依据。化验结果请以原始检验报告为准；如有紧急不适，请及时就医。</p>
+              <p>据个人记录整理，仅供就诊沟通。数值请核对原始报告，用药以医生处方为准。</p>
             </div>
             <span>蝶迹 · 本机生成</span>
           </footer>
@@ -1544,178 +1561,186 @@
   /* ------------------------------------------------------------------------
      LEARN PAGE
      ------------------------------------------------------------------------ */
+  const bloodWarning = '服用赛治（甲巯咪唑）或丙硫氧嘧啶等抗甲状腺药期间，若有发热、咽痛或口腔溃疡中的任一项，请暂停该药并立即就医查血常规和白细胞分类，关注中性粒细胞绝对计数。医生确认安全后再恢复用药。';
+  const liverWarning = '服用抗甲状腺药时若出现眼白或皮肤发黄、尿色明显加深，请暂停该药并立即就医检查肝功能。医生确认安全后再恢复用药。';
+  const emergencyWarning = '胸痛、呼吸困难、晕厥、意识异常或高热伴心跳很快，请立即拨打 120。';
+
   function renderLearn() {
+    const guidelines = 'https://qr.csupress.com.cn/uploadFiles/101/8024/pdf/3-5-1.pdf';
+    const articles = [
+      {
+        category: '读懂检查', title: '甲功先看哪几项？为什么 TSH 还很低？',
+        lead: '分清游离激素、总量指标和促甲状腺激素。',
+        content: [
+          'FT4 是游离甲状腺素，FT3 是游离三碘甲状腺原氨酸。两者升高且促甲状腺激素（TSH）降低，提示甲状腺激素过多，需结合病因判断。',
+          '治疗早期，FT4 可能已经正常而 T3 仍偏高。TSH 也可能延迟数月才回升。复诊时带上整份化验单和用药变动记录，不能单凭 TSH 自行加药。',
+          '总 T3、总 T4 包含与蛋白结合的部分。只测了总量时，请分别记在 TT3、TT4 下，不能当成 FT3、FT4。'
+        ],
+        source: ['Graves 病用药监测综述（2022）', 'https://pmc.ncbi.nlm.nih.gov/articles/PMC9174594/']
+      },
+      {
+        category: '读懂检查', title: 'TRAb、TPOAb、TgAb 一起升高就是桥本吗？',
+        lead: '三种抗体可以同时出现，判断甲亢病因时作用不同。',
+        content: [
+          'TRAb 是促甲状腺激素受体抗体。甲状腺激素过多且 TRAb 阳性时，支持 Graves 病。医生也会结合它评估疗程和停药后的复发风险。',
+          '甲状腺过氧化物酶抗体（TPOAb）和甲状腺球蛋白抗体（TgAb）在桥本甲状腺炎中常见，Graves 病患者也可能明显升高。仅凭抗体或一次服药期间的甲减，无法确认两病共存。',
+          '抗体数值不能换算成药量。判断当前甲功要结合 FT3、FT4、TSH 和症状，抗体复查尽量选择相同实验室和方法。'
+        ],
+        source: ['中国甲亢诊治指南（2022）· 抗体', guidelines + '#page=8']
+      },
+      {
+        category: '读懂检查', title: '不同医院的结果，怎样比较？',
+        lead: '先核对名称、单位、参考范围及检测限。',
+        content: [
+          '每份单据都用当次的参考范围。方法和仪器不同，尤其是抗体结果，不能简单按两次数字的差值判断病情变化。',
+          '报告写“小于”或“大于”，表示只知道界限。请保留原始符号。若检测单位与录入单位不同，请先请检验科或医生确认，不能直接照抄数值。',
+          '出现与身体感受或以往趋势很不一致的结果时，带上补充剂和药物清单。高剂量生物素等可能干扰化验，是否需要处理由医生决定。'
+        ],
+        source: ['中国甲亢诊治指南（2022）· 检测方法', guidelines + '#page=8']
+      },
+      {
+        category: '用药安全', title: '吃赛治时发热、咽痛或口腔溃疡怎么办？',
+        lead: '只出现一项也要处理，不要等下次预约。',
+        content: [
+          bloodWarning,
+          '这些症状可能是粒细胞缺乏的早期表现。即使之前血常规正常或现在服药量很小，也不能靠上次结果排除。到院时主动说明正在使用抗甲状腺药。',
+          '白细胞总数（WBC）与中性粒细胞绝对计数（ANC）不是同一个数值。请带上含白细胞分类的报告，请医生判断。'
+        ],
+        source: ['中国甲亢诊治指南（2022）· 推荐 5-7', guidelines + '#page=14']
+      },
+      {
+        category: '用药安全', title: '黄疸、深色尿或皮疹要怎么处理？',
+        lead: '留意肝损伤和严重过敏信号。',
+        content: [
+          liverWarning,
+          '肝功能报告中的 ALT、AST 是转氨酶。就医时还需结合胆红素和其他检查判断，不能靠一项指标排除药物性肝损伤。',
+          '新发皮疹或荨麻疹应尽快联系医生。若皮疹快速扩散或起疱，应立即就医。唇舌或咽喉突然肿胀、喘不过气，立即拨 120。'
+        ],
+        source: ['美国甲状腺学会 · 甲亢诊治指南（2016）', 'https://journals.sagepub.com/doi/10.1089/thy.2016.0229']
+      },
+      {
+        category: '饮食与生活', title: '甲亢可以用加碘盐吗？',
+        lead: '甲亢未控制、病情稳定和准备怀孕时，建议会有差别。',
+        content: [
+          '甲亢未控制时，应限制碘摄入。做饭可选未加碘盐，避免海带、紫菜、海苔等高碘食物和含碘补充剂。',
+          '甲功稳定后与医生评估能否恢复适量加碘盐，不要自行长期严格限碘。备孕、孕期、哺乳期及放射性碘治疗前，需单独讨论碘摄入。',
+          '增强 CT 或血管造影前告诉医生甲亢病史及近期甲功，由医疗团队评估含碘造影剂的使用。'
+        ],
+        source: ['中国居民补碘指南 · 甲状腺疾病', 'https://www.nhc.gov.cn/jkj/c100062/201805/ebb35db6741d4cada8636bc3f3f0620b/files/1733137762061_71700.pdf#page=22']
+      },
+      {
+        category: '饮食与生活', title: '心慌缓解后，还要观察什么？',
+        lead: '用静息心率、睡眠、体重和症状补充化验记录。',
+        content: [
+          '尽量在相似的时段和条件下记录。心慌、怕热多汗、手抖或乏力时，记下什么时候开始、持续多久、是否影响活动。',
+          '因为控制心率的药物也能减轻心慌，感觉好转不能代替甲功复查。静息时仍持续心跳很快或明显不规则，请及时就医。',
+          emergencyWarning
+        ],
+        source: ['美国甲状腺学会 · 甲亢症状与治疗', 'https://www.thyroid.org/hyperthyroidism/']
+      },
+      {
+        category: '就医与复查', title: '眼干、复视或视力变化，什么时候看眼科？',
+        lead: '出现视力下降、颜色变淡或视野缺损时要立即就医。',
+        content: [
+          'Graves 眼病可表现为干涩、眼胀、眼睑肿或眼球突出。避免吸烟和二手烟。干涩时可请医生推荐人工泪液。',
+          '新出现的复视、眼痛或眼睛闭不拢需尽快看眼科。若视力下降、颜色看起来变暗或变淡、视野缺损，立即到眼科急诊，别等下次甲功复查。'
+        ],
+        source: ['美国甲状腺学会 · 甲状腺眼病', 'https://www.thyroid.org/thyroid-eye-disease/']
+      },
+      {
+        category: '就医与复查', title: '备孕或发现怀孕，要联系哪位医生？',
+        lead: '尽早联系内分泌科和产科说明治疗方案。',
+        content: [
+          '计划怀孕时，先和内分泌科医生讨论甲功是否稳定、现用药是否合适，以及何时复查。孕期的治疗目标和药物选择会随孕周变化。',
+          '如果正在服用甲巯咪唑或丙硫氧嘧啶，怀疑或确认怀孕时立即联系医疗团队。带上药名、每日剂量和最近一次甲功，不要因怀孕自行停药或换药。'
+        ],
+        source: ['美国甲状腺学会 · 孕期甲亢', 'https://www.thyroid.org/hyperthyroidism-in-pregnancy/']
+      },
+      {
+        category: '就医与复查', title: '调药后复诊，怎样说清楚这段时间的变化？',
+        lead: '把抽血前的实际用量和新的医嘱分开记。',
+        content: [
+          '列出每次调量、暂停和恢复的日期，注明每片多少毫克、每天实际服用多少。抽血当天若刚换方案，请告诉医生抽血前用的是哪个方案。',
+          '带上化验原单、既往检查和药盒。复查项目若仅有抗体，向医生确认是否也需要甲功。需要查血常规或肝功能的时间由医生结合用药和症状安排。',
+          '离开诊室前，确认下一阶段用药方式、复查项目和日期，以及哪些情况要提前联系医生。'
+        ],
+        source: ['中国甲亢诊治指南（2022）· 药物随访', guidelines + '#page=12']
+      }
+    ];
+    const categories = ['全部', ...new Set(articles.map((article) => article.category))];
     const head = pageHead({
-      eyebrow: '健康教育 · 与医生一起做决定',
+      eyebrow: '甲亢与日常照护',
       title: '健康知识',
-      subtitle: '把最常见的疑问讲清楚，帮助你在复诊时问出更好的问题。内容不替代个体化诊疗。',
+      subtitle: '了解检查、用药和复查。具体治疗请以接诊医生的意见为准。',
       actions: `<a class="btn btn-secondary" href="#/summary">${icon('file')}就诊摘要</a><a class="btn btn-primary" href="#/visits">${icon('calendar')}复查计划</a>`
     });
     return `
-      <div class="page learn-page">
+      <div class="page learn-page wb-learn">
         ${head}
-        <section class="learn-hero">
-          <div class="learn-hero-copy">
-            <span class="learn-kicker">A CALMER WAY TO UNDERSTAND</span>
-            <h2>先理解，<br>再和医生一起决定。</h2>
-            <p>甲亢的治疗是一个持续调整的过程。数字会波动，方案也会变化。这里整理的是常见原则，不是给你的个人处方。</p>
-          </div>
-          <div class="learn-hero-art" aria-hidden="true">
-            <svg viewBox="0 0 300 210" fill="none">
-              <circle cx="152" cy="102" r="78" stroke="rgba(247,243,232,.18)"/>
-              <circle cx="152" cy="102" r="54" stroke="rgba(247,243,232,.26)"/>
-              <path d="M114 94c8-13 22-19 33-12 7 5 9 14 5 23-5 12-18 18-29 13-10-4-15-14-9-24Z" fill="rgba(184,220,204,.5)"/>
-              <path d="M188 94c-8-13-22-19-33-12-7 5-9 14-5 23 5 12 18 18 29 13 10-4 15-14 9-24Z" fill="rgba(240,230,211,.6)"/>
-              <path d="M151 101v28" stroke="#f4efe3" stroke-width="1.5" stroke-linecap="round"/>
-              <circle cx="151" cy="88" r="5" fill="#f4efe3"/>
-              <path d="M78 176h146M103 161v30M203 161v30" stroke="rgba(255,255,255,.14)"/>
-            </svg>
+        <section class="wb-alert-panel" aria-labelledby="wbUrgent">
+          <h2 id="wbUrgent">${icon('alert')} 需要立即处理的情况</h2>
+          <p class="wb-emergency">${emergencyWarning}</p>
+          <div class="wb-alert-grid">
+            <div><h3>发热、咽痛或口腔溃疡</h3><p>${bloodWarning}</p></div>
+            <div><h3>黄疸或深色尿</h3><p>${liverWarning}</p></div>
+            <div><h3>视力或视野变化</h3><p>视力下降、看颜色变淡或视野缺损，请立即到眼科急诊。新出现复视或眼痛也要尽快看眼科。</p></div>
           </div>
         </section>
-
-        <section class="red-flag-card">
-          <div class="red-flag-heading">
-            <span class="red-flag-icon">${icon('alert')}</span>
-            <div><span class="safety-kicker">需要尽快就医</span><h2>这些情况，不要等下一次复查。</h2></div>
+        <section class="wb-questions" aria-labelledby="wbTopicHeading">
+          <div class="wb-query">
+            <h2 id="wbTopicHeading">常见问题 <span class="knowledge-count" role="status" aria-live="polite">共 ${articles.length} 条</span></h2>
+            <label class="wb-search">${icon('search')}<input id="wbSearch" type="search" autocomplete="off" aria-label="搜索健康知识" placeholder="搜索抗体、碘盐、咽痛等" maxlength="80"></label>
           </div>
-          <div class="red-flag-grid">
-            <div><strong>发热与咽痛</strong><p>服抗甲状腺药期间出现高热、明显咽痛或口腔溃疡，尽快联系医生并检查血常规。</p></div>
-            <div><strong>黄疸信号</strong><p>皮肤或眼白发黄、尿色明显加深、持续恶心或右上腹不适，尽快就医。</p></div>
-            <div><strong>眼部急症</strong><p>眼痛、畏光明显加重、复视或视力下降，应尽快到眼科评估。</p></div>
-            <div><strong>心肺症状</strong><p>胸痛、晕厥、呼吸困难或心悸突然明显加重，请及时就医或呼叫急救。</p></div>
+          <div class="wb-filters" role="group" aria-label="知识分类">
+            ${categories.map((label, i) => `<button type="button" data-action="filter-knowledge" data-category="${esc(label)}" aria-pressed="${i === 0}">${esc(label)}</button>`).join('')}
           </div>
+          <div class="wb-articles">${articles.map(knowledgeCard).join('')}</div>
+          <div class="wb-empty" hidden>没有匹配的问题。<button type="button" class="text-button" data-action="clear-knowledge">清除筛选</button></div>
         </section>
-
-        <div class="knowledge-toolbar">
-          <div><span class="section-kicker">READING ROOM</span><h2>从你此刻最关心的问题开始</h2></div>
-          <span class="knowledge-count">10 篇 · 通俗整理</span>
-        </div>
-
-        <div class="knowledge-grid">
-          ${knowledgeCard({
-            category: '读懂检查', tone: 'sage', read: '约 3 分钟',
-            title: '甲功化验单，先看哪几项？',
-            lead: 'TSH、FT4、FT3 分别在说什么？为什么不能只看一个数值？',
-            content: `
-              <p>常见的甲功组合包括 <strong>TSH（促甲状腺激素）</strong>、<strong>FT4（游离甲状腺素）</strong>和 <strong>FT3（游离三碘甲状腺原氨酸）</strong>。不同医院和实验室的具体组合可能不同。</p>
-              <ul>
-                <li><strong>FT4 / FT3</strong> 更直接反映血液中甲状腺激素的水平。甲亢时通常升高。</li>
-                <li><strong>TSH</strong> 是垂体对甲状腺激素的反馈。甲状腺激素过多时，TSH 通常会被抑制而偏低。</li>
-                <li>治疗过程中，FT4/FT3 可能先恢复，而 TSH 需要更长时间才回到参考范围。</li>
-              </ul>
-              <p class="knowledge-callout">单看一次结果不足以判断病情。用药阶段、症状、抗体、肝功能和血常规等信息，医生会一起考虑。</p>`
-          })}
-          ${knowledgeCard({
-            category: '读懂检查', tone: 'ochre', read: '约 2 分钟',
-            title: '为什么 TSH 和 FT4 的方向常常相反？',
-            lead: '一个偏高、一个偏低，并不一定是化验错了。',
-            content: `
-              <p>可以把 TSH 理解为垂体发给甲状腺的“指令”。当血液里的甲状腺激素偏多时，垂体减少 TSH 分泌，试图让甲状腺“放慢一点”；所以甲亢常见 <strong>FT4/FT3 高、TSH 低</strong>。</p>
-              <p>在治疗过程中，激素水平下降后，垂体需要一段时间恢复，TSH 可能仍然偏低，或者逐步回升。这就是为什么医生有时更关注 FT4/FT3 的即时变化，同时观察 TSH 的长期趋势。</p>
-              <p class="knowledge-callout">不要只凭 TSH 一项自行加减药。治疗目标会受到病因、年龄、妊娠状态、心脏情况等因素影响。</p>`
-          })}
-          ${knowledgeCard({
-            category: '化验常识', tone: 'stone', read: '约 2 分钟',
-            title: '参考范围，为什么要以你的化验单为准？',
-            lead: '不同实验室的仪器、方法和单位不同，数字不能跨化验单硬比。',
-            content: `
-              <p>每个实验室会根据自己使用的检测方法和人群设定参考范围。同一个数值，在一家实验室可能“轻微偏高”，在另一家也许已经在参考范围内。</p>
-              <p>蝶迹会为每一次记录单独保存参考范围，也是因为这一点。回看趋势时，也应留意化验单是否来自同一实验室、是否更换了检测方法。</p>
-              <p class="knowledge-callout">参考范围不等于“个体治疗目标”。例如妊娠期、老年人或合并心脏病时，医生关注的重点可能不同。</p>`
-          })}
-          ${knowledgeCard({
-            category: '用药安全', tone: 'rose', read: '约 3 分钟', featured: true,
-            title: '服用抗甲状腺药，哪些信号要尽快就医？',
-            lead: '发热伴咽痛、黄疸或广泛皮疹，不要自行观察等待。',
-            content: `
-              <p>甲巯咪唑和丙硫氧嘧啶是治疗甲亢常用的抗甲状腺药物，具体使用由医生决定。治疗期间需要关注少数但重要的不良反应。</p>
-              <ul>
-                <li><strong>发热、明显咽痛、口腔溃疡：</strong>可能提示白细胞或中性粒细胞减少，需尽快联系医生并检查血常规。</li>
-                <li><strong>皮肤或眼白发黄、尿色加深：</strong>可能提示肝脏损伤，需要尽快评估。</li>
-                <li><strong>广泛皮疹、明显瘙痒或面部肿胀：</strong>让医生判断是否与药物有关。</li>
-                <li><strong>关节明显疼痛、气促等异常：</strong>也需要及时告诉医生。</li>
-              </ul>
-              <p>不要因为担心副作用就自行停药，也不要强忍不适等到预约日。尽快联系医生或前往急诊，并告知正在使用的药物；如何处理由医生决定。</p>`
-          })}
-          ${knowledgeCard({
-            category: '用药安全', tone: 'sage', read: '约 2 分钟',
-            title: '复查肝功能和血常规，在监测什么？',
-            lead: '这些检查不是为了增加焦虑，而是为了更安全地用药。',
-            content: `
-              <p>抗甲状腺药物可能影响白细胞和肝功能。因此医生会根据治疗阶段、既往结果与个人情况安排血常规或肝功能检查；具体项目与频率因人而异。</p>
-              <p>在蝶迹里，你可以把这些结果和甲功记录在一起，复诊时更容易说明“什么时候查过、结果如何、有没有变化”。</p>
-              <p class="knowledge-callout">如果医生没有安排某项检查，不代表一定不需要；如果你出现相关症状，即使还没到预约日，也应主动联系医生。</p>`
-          })}
-          ${knowledgeCard({
-            category: '日常管理', tone: 'ochre', read: '约 3 分钟',
-            title: '甲亢期间，碘盐、海带到底怎么吃？',
-            lead: '不需要盲目“零碘”，但应避免额外大量摄碘。',
-            content: `
-              <p>碘是合成甲状腺激素的原料。甲亢未控制时，大量摄入碘可能不利于病情控制。日常通常建议避免海带、紫菜等高碘食物的大量摄入，具体饮食限制请听从医生或营养师建议。</p>
-              <p>使用加碘盐时无需过度恐慌，也不建议自行改成完全无碘饮食。做增强 CT、造影等含碘检查前，记得告诉医生你有甲亢。</p>
-              <p class="knowledge-callout">保证足够能量与蛋白质、规律作息、限制酒精和过量咖啡因，往往比追求某种“神奇食物”更重要。</p>`
-          })}
-          ${knowledgeCard({
-            category: '日常管理', tone: 'stone', read: '约 2 分钟',
-            title: '心率、体重和睡眠，是很有价值的线索',
-            lead: '每天 1 分钟的小记录，能补上化验单看不到的细节。',
-            content: `
-              <p>甲亢可能带来心悸、手抖、怕热、多汗、体重下降、排便增多和睡眠变差。开始治疗后，这些感受通常会逐渐减轻，但速度因人而异。</p>
-              <p>记录静息心率、体重、睡眠和症状程度，可以帮助你和医生描述“我最近到底怎么样”。比单次数字更有意义的，是几周内的走向。</p>
-              <p class="knowledge-callout">如果静息心率持续很快、胸痛、气短或晕厥，请及时就医。应用里的记录不能替代心电图或其他检查。</p>`
-          })}
-          ${knowledgeCard({
-            category: '特殊阶段', tone: 'rose', read: '约 3 分钟',
-            title: '备孕、怀孕与甲亢：需要提前规划',
-            lead: '不要擅自停药，也不要等到怀孕后再调整方案。',
-            content: `
-              <p>甲亢本身以及抗甲状腺药物都可能影响妊娠过程。如果有备孕计划，应提前与内分泌科医生沟通，并在医生指导下把甲状腺功能控制在合适范围。</p>
-              <p>怀孕后，药物种类和剂量可能需要调整，甲功监测也会更频繁。请同时与内分泌科和产科团队随访，不要自行停药或换药。</p>
-              <p class="knowledge-callout">如果怀孕期间出现明显心悸、持续呕吐、发热或其他不适，请尽快联系医生。</p>`
-          })}
-          ${knowledgeCard({
-            category: '眼部健康', tone: 'sage', read: '约 2 分钟',
-            title: 'Graves 眼病：戒烟与日常照护',
-            lead: '眼部不适不总是“看累了”，有些变化需要尽快到眼科。',
-            content: `
-              <p>部分 Graves 病患者会出现眼干、畏光、眼睑肿胀、眼球突出或复视。戒烟非常重要；外出可戴太阳镜，眼干时可在医生建议下使用人工泪液。</p>
-              <p>睡觉时抬高床头、减少长时间用眼，可能有助于缓解部分不适。不要自行使用含激素的眼药水。</p>
-              <p class="knowledge-callout">出现眼痛、视力下降、明显复视或眼球活动受限时，请尽快到眼科就诊。</p>`
-          })}
-          ${knowledgeCard({
-            category: '复诊准备', tone: 'stone', read: '约 2 分钟',
-            title: '复诊时间有限，怎样把问题问清楚？',
-            lead: '带上数据、说清变化、只问最重要的两三件事。',
-            content: `
-              <p>复诊前可以先写下三个最关心的问题，例如：现阶段治疗目标是什么？最近的变化需要调整方案吗？下次复查安排在什么时候？</p>
-              <p>用自己的话描述身体变化，包括时间、频率和影响程度。例如“最近两周下午会心慌，每次约十分钟”，比“有点不舒服”更容易帮助医生判断。</p>
-              <p>把正在使用的药物、实际服用方式和近期化验单一起带上。如果曾漏服或有不适，也请如实告诉医生，不需要因为担心被批评而隐瞒。</p>
-              <p class="knowledge-callout">蝶迹可以生成一页就诊摘要，但它只是记录整理，不能替代你的病历和医生的判断。</p>`
-          })}
-        </div>
-
-        <section class="knowledge-sources">
-          <div class="sources-mark">${icon('book')}</div>
-          <div>
-            <h3>内容依据与说明</h3>
-            <p>本页内容面向患者做通俗整理，参考中华医学会内分泌学分会相关甲亢诊治指南及常见患者教育资料，并经编辑整理。它不能替代医生的诊断、处方或个体化建议，具体处理请以你的医生意见为准。</p>
-            <p class="sources-small">如果你觉得某段内容不清楚，欢迎把它带进下一次复诊，和医生讨论。</p>
-          </div>
-        </section>
+        <footer class="wb-refs">
+          <p>正文可离线阅读。打开参考资料会访问外部网站。</p>
+          <a href="https://www.nhc.gov.cn/xcs/c100122/202405/f251e896a50a49ff8c632b4b3da93126/files/1734001844015_12363.pdf#page=50" target="_blank" rel="noopener noreferrer">国家卫健委 · 急救电话 120</a>
+          <a href="https://www.nhs.uk/conditions/anaphylaxis/" target="_blank" rel="noopener noreferrer">NHS · 严重过敏</a>
+          <a href="https://www.nhs.uk/conditions/overactive-thyroid-hyperthyroidism/complications/" target="_blank" rel="noopener noreferrer">NHS · 甲亢危象</a>
+          <a href="https://www.yantai.gov.cn/art/2025/11/6/art_95927_3297199.html" target="_blank" rel="noopener noreferrer">烟台市政府 · 甲状腺疾病与碘盐</a>
+        </footer>
       </div>`;
   }
 
-  function knowledgeCard(options) {
+  function knowledgeCard(article) {
     return `
-      <details class="knowledge-card tone-${options.tone}${options.featured ? ' is-featured' : ''}">
+      <details class="knowledge-card" data-topic="${esc(article.category)}">
         <summary>
-          <span class="knowledge-card-top"><span class="knowledge-category">${esc(options.category)}</span><span class="knowledge-read">${esc(options.read)}</span></span>
-          <h3>${esc(options.title)}</h3>
-          <span class="knowledge-lead">${esc(options.lead)}</span>
-          <span class="knowledge-expand">展开阅读 ${icon('arrow-right')}</span>
+          <span class="wb-topic">${esc(article.category)}</span>
+          <span class="wb-question-copy"><strong>${esc(article.title)}</strong><span>${esc(article.lead)}</span></span>
+          ${icon('chevron-down')}
         </summary>
-        <div class="knowledge-body">${options.content}</div>
+        <div class="knowledge-body">
+          ${article.content.map((paragraph) => `<p>${esc(paragraph)}</p>`).join('')}
+          <a href="${esc(article.source[1])}" target="_blank" rel="noopener noreferrer">${icon('book')}${esc(article.source[0])}<span class="sr-only">在新窗口打开</span></a>
+        </div>
       </details>`;
+  }
+
+  function updateKnowledge(category, reset) {
+    const root = document.querySelector('.wb-learn');
+    if (!root) return;
+    const input = root.querySelector('#wbSearch');
+    if (reset) input.value = '';
+    const topic = category || root.querySelector('.wb-filters [aria-pressed="true"]').dataset.category;
+    root.querySelectorAll('.wb-filters button').forEach((item) => {
+      item.setAttribute('aria-pressed', String(item.dataset.category === topic));
+    });
+    const normalize = (text) => text.toLowerCase().replace(/[\s-]+/g, '');
+    const query = normalize(input.value);
+    let count = 0;
+    root.querySelectorAll('.knowledge-card').forEach((card) => {
+      card.hidden = (topic !== '全部' && card.dataset.topic !== topic) || !normalize(card.textContent).includes(query);
+      if (!card.hidden) count++;
+    });
+    root.querySelector('.knowledge-count').textContent = `共 ${count} 条`;
+    root.querySelector('.wb-empty').hidden = count !== 0;
+    if (reset) input.focus();
   }
 
   /* ------------------------------------------------------------------------
@@ -1741,6 +1766,8 @@
     return `
       <div class="page settings-page">
         ${head}
+        ${embeddedProfile ? `<section class="personal-note"><strong>个人离线版</strong><p>此 HTML 含建档时的健康资料。后续修改仅保存在当前浏览器，无法写回原文件。请定期导出 JSON，换设备或清理缓存前先备份。清空本机记录不会删除文件内原始资料。</p>${button('export-json','导出最新备份',{icon:'download',size:'sm'})}</section>` : ''}
+        ${home || pages ? '<div id="home-settings"></div>' : ''}
         <div class="settings-layout">
           <div class="settings-main">
             <section class="card settings-card">
@@ -1760,14 +1787,15 @@
             </section>
 
             <section class="card settings-card">
-              ${cardHeader('参考范围默认值', '仅影响之后新增的化验记录', '', 'settings')}
+              ${cardHeader('参考范围默认值', '常见成人示例值 · 仅影响之后新增的化验记录', '', 'settings')}
               <form id="rangesForm" class="ranges-form" novalidate>
                 <div class="range-form-grid">
                   ${INDICATOR_ORDER.map((key) => {
                     const meta = INDICATORS[key];
+                    const kindText = indicatorKindText(key);
                     const range = state.settings.ranges[key] || { low: meta.low, high: meta.high };
                     return `<div class="range-form-item">
-                      <div class="range-form-label"><strong>${key}</strong><span>${esc(meta.name)}</span><small>${esc(meta.unit)}</small></div>
+                      <div class="range-form-label"><strong>${key}</strong><span>${esc(meta.name)}</span><small>${esc(meta.unit)}${kindText ? ` · ${kindText}` : ''}</small></div>
                       <div class="range-form-inputs">
                         <label><span>下限</span><input type="text" inputmode="decimal" name="range_${key}_low" value="${esc(range.low)}"></label>
                         <span class="range-dash">–</span>
@@ -1776,7 +1804,7 @@
                     </div>`;
                   }).join('')}
                 </div>
-                <div class="range-notice">${icon('info')} 不同医院、不同检测方法的参考范围不同。请优先使用你的化验单上的数值。修改默认值不会改动已保存的检查记录。</div>
+                <div class="range-notice">${icon('info')} 这些是常见成人化学发光平台的示例参考区间，不是统一的“正常值”。请优先使用化验单上的数值。TT4、TT3 是总量指标，数值范围通常明显宽于 FT4、FT3，不能直接比较；抗体项目的上限是阳性判断阈值，不同检测系统差异很大。妊娠、儿童等特殊人群需使用对应的参考区间。修改默认值不会改动已保存的检查记录。</div>
                 <div class="form-actions">
                   <button type="button" class="btn btn-ghost" data-action="reset-ranges">${icon('refresh')}恢复示例默认值</button>
                   <button type="submit" class="btn btn-primary">${icon('check')}保存参考范围</button>
@@ -1785,7 +1813,7 @@
             </section>
 
             <section class="card settings-card data-card">
-              ${cardHeader('数据与备份', '所有数据保存在当前浏览器', '', 'file')}
+              ${cardHeader('数据与备份', home ? '导出此设备上的最新记录' : '所有数据保存在当前浏览器', '', 'file')}
               <div class="data-stats">
                 <div><strong>${counts.records}</strong><span>检查记录</span></div>
                 <div><strong>${counts.daily}</strong><span>状态打卡</span></div>
@@ -1796,6 +1824,7 @@
                 <button type="button" class="data-action" data-action="export-json">${icon('download')}<span class="data-action-copy"><strong>导出完整备份</strong><span>包含所有记录与档案的 JSON 文件</span></span>${icon('chevron-right')}</button>
                 <button type="button" class="data-action" data-action="export-csv">${icon('file')}<span class="data-action-copy"><strong>导出化验 CSV</strong><span>适合在 Excel 中查看的指标明细</span></span>${icon('chevron-right')}</button>
                 <button type="button" class="data-action" data-action="import-json">${icon('upload')}<span class="data-action-copy"><strong>从备份导入</strong><span>用之前的 JSON 备份覆盖当前数据</span></span>${icon('chevron-right')}</button>
+                ${lastImport ? `<button type="button" class="data-action" data-action="undo-import">${icon('refresh')}<span class="data-action-copy"><strong>撤回上次导入</strong><span>仅在本次页面打开期间可用，恢复导入前的全部记录</span></span>${icon('chevron-right')}</button>` : ''}
                 <input type="file" id="importFile" accept=".json,application/json" hidden>
               </div>
               ${recoveryAvailable ? `<div class="data-recovery">
@@ -1803,25 +1832,25 @@
                 <div><strong>发现一份无法读取的本地数据副本</strong><p>应用当前使用临时数据。原始内容仍保留在本机，可先下载留档。</p></div>
                 <button type="button" class="btn btn-ghost btn-sm" data-action="export-recovery">下载恢复副本</button>
               </div>` : ''}
-              <div class="data-danger">
+              ${home ? '<p class="field-hint">同步期间仅可导出。切换主档请先备份并断开同步，避免误覆盖其他设备。</p>' : `<div class="data-danger">
                 <div>
                   <h3>数据管理</h3>
-                  <p>可以重新载入演示数据，或清空本机上的全部记录。清空后无法恢复，建议先导出备份。</p>
+                  <p>${embeddedProfile ? '可恢复文件内的首次档案。清空仅作用于当前浏览器，HTML 内的原始资料会保留。' : '可以重新载入演示数据，或清空本机上的全部记录。'}操作前请先导出备份。</p>
                 </div>
                 <div class="danger-actions">
-                  <button type="button" class="btn btn-ghost btn-sm" data-action="load-demo">${icon('refresh')}载入演示数据</button>
-                  <button type="button" class="btn btn-danger-ghost btn-sm" data-action="clear-all">${icon('trash')}清空全部数据</button>
+                  ${embeddedProfile ? button('reset-local','恢复首次档案',{variant:'ghost',size:'sm',icon:'refresh'}) : button('load-demo','载入演示数据',{variant:'ghost',size:'sm',icon:'refresh'})}
+                  <button type="button" class="btn btn-danger-ghost btn-sm" data-action="clear-all">${icon('trash')}清空浏览器记录</button>
                 </div>
-              </div>
+              </div>`}
             </section>
           </div>
           <aside class="settings-aside">
             <section class="card privacy-panel">
               <span class="privacy-panel-icon">${icon('lock')}</span>
               <h2>只属于你的记录</h2>
-              <p>蝶迹把数据保存在浏览器 localStorage 中，没有账号、没有服务器同步，也不会上传任何健康信息。</p>
+              <p>${home?'档案保存在本机浏览器和配对的家庭电脑。仅在可信家庭网络同步。请勿使用共享设备。':'蝶迹把数据保存在浏览器 localStorage 中，没有账号、没有服务器同步，也不会上传任何健康信息。'}</p>
               <ul>
-                <li>${icon('check')}不上传、不追踪、不投放广告</li>
+                <li>${icon('check')}${home?'无外部云端同步':'不上传、不追踪、不投放广告'}</li>
                 <li>${icon('check')}不需要手机号或实名认证</li>
                 <li>${icon('check')}可随时导出完整备份</li>
               </ul>
@@ -1832,7 +1861,7 @@
             <section class="card about-panel">
               <div class="about-brand"><span class="footer-mark">${icon('activity')}</span><div><strong>蝶迹</strong><span>THYROID CARE</span></div></div>
               <p>一个安静、清楚、尊重隐私的甲亢记录工具。</p>
-              <div class="about-row"><span>版本</span><strong>1.3.0 · 本地优先</strong></div>
+              <div class="about-row"><span>版本</span><strong>${pages ? '2.1.0 · 家庭同步可选' : '2.0.0 · 本地优先'}</strong></div>
               <div class="about-row"><span>数据位置</span><strong>当前浏览器</strong></div>
               <div class="about-row"><span>医疗内容</span><strong>患者教育参考</strong></div>
               <p class="about-disclaimer">本应用不提供诊断、处方或治疗调整建议，不能替代专业医疗照护。如出现紧急症状，请及时就医。</p>
@@ -1845,8 +1874,9 @@
   /* ------------------------------------------------------------------------
      ROUTER + PAGE CHART MOUNTING
      ------------------------------------------------------------------------ */
-  const pages = {
+  const renderers = {
     overview: renderOverview,
+    journey: journey.render,
     trends: renderTrends,
     records: renderRecords,
     medications: renderMedications,
@@ -1858,7 +1888,7 @@
 
   function getRouteId() {
     const raw = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0];
-    return pages[raw] ? raw : 'overview';
+    return Object.hasOwn(renderers, raw) ? raw : 'overview';
   }
 
   function renderRoute(options) {
@@ -1869,16 +1899,19 @@
     cleanupCharts();
     chartAnimationDisabled = opts.animateCharts === false;
     currentRoute = nextRoute;
-    const renderer = pages[currentRoute] || renderOverview;
+    renderedDay = todayKey();
+    const renderer = renderers[currentRoute] || renderOverview;
     appEl.innerHTML = renderer();
     if (!opts.silent) {
       const pageNode = appEl.querySelector('.page');
       if (pageNode) pageNode.classList.add('page-enter');
     }
     updateChrome();
+    (home || pages)?.render();
     if (!opts.preserveScroll) window.scrollTo({ top: 0, behavior: 'auto' });
     if (routeChanged && !opts.initial) appEl.focus({ preventScroll: true });
-    requestAnimationFrame(() => mountPageCharts(currentRoute));
+    const serial = ++renderSerial;
+    requestAnimationFrame(() => { if (renderSerial === serial) mountPageCharts(currentRoute); });
   }
 
   function mountPageCharts(route) {
@@ -1887,19 +1920,18 @@
       const latest = M.latestRecord(state);
       if (!chartEl || !latest) return;
       const key = chartEl.getAttribute('data-indicator') || 'TSH';
-      const points = M.seriesFor(state, key, 183);
+      const points = M.seriesFor(state, key, 0).slice(-10);
       if (!points.length) return;
       const latestPoint = points[points.length - 1];
       const ref = { low: latestPoint.low, high: latestPoint.high };
       mountChart(chartEl, {
         points,
         indicator: key,
-        variant: 'dark',
-        compact: true,
-        height: chartHeight(false),
+        compact: false,
+        height: window.innerWidth < 640 ? 199 : 228,
         showReference: true,
         showXAxis: true,
-        showYAxis: false,
+        showYAxis: true,
         reference: ref,
         animate: !chartAnimationDisabled,
         onSelect: (point) => openRecordDetails(point.recordId)
@@ -1927,10 +1959,10 @@
       });
     }
     if (route === 'summary') {
-      PRIMARY_INDICATORS.forEach((key) => {
+      summaryChartKeys().forEach((key) => {
         const chartEl = document.querySelector(`[data-summary-chart="${key}"]`);
         if (!chartEl) return;
-        const points = M.seriesFor(state, key, 365);
+        const points = M.seriesFor(state, key, 0);
         if (!points.length) {
           chartEl.innerHTML = '<span class="summary-chart-empty">暂无足够数据</span>';
           return;
@@ -1985,7 +2017,9 @@
     if (appShell) appShell.setAttribute('inert', '');
     if (mobileNav) mobileNav.setAttribute('inert', '');
     requestAnimationFrame(() => {
+      if (!layer.isConnected || layer.classList.contains('is-closing')) return;
       layer.classList.add('is-open');
+      if (layer.contains(document.activeElement)) return;
       const focusTarget = opts.initialFocus
         ? layer.querySelector(opts.initialFocus)
         : layer.querySelector('input:not([type="hidden"]), select, textarea, button:not([data-close-layer])')
@@ -2029,6 +2063,8 @@
       const best = top.querySelector('input:not([type="hidden"]), select, textarea, button:not([data-close-layer])');
       if (best) setTimeout(() => { try { best.focus({ preventScroll: true }); } catch (error) {} }, 0);
     }
+    target.setAttribute('inert','');
+    target.querySelectorAll('form[id]').forEach(form=>form.removeAttribute('id'));
     target.classList.add('is-closing');
     const delay = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180;
     setTimeout(() => target.remove(), delay);
@@ -2156,29 +2192,45 @@
   /* ------------------------------------------------------------------------
      LAB MODAL
      ------------------------------------------------------------------------ */
+  function labRangeMode(entry, key) {
+    const { upperOnly, highExclusive } = M.referenceOptions(entry, key);
+    return upperOnly ? (highExclusive ? 'lt' : 'lte') : (highExclusive ? 'open' : 'between');
+  }
+
   function labRowMarkup(key, record) {
     const meta = INDICATORS[key];
+    const kindText = indicatorKindText(key);
     const entry = record && record.panel ? record.panel[key] : null;
     const defaults = state.settings.ranges[key] || { low: meta.low, high: meta.high };
     const low = entry ? entry.low : defaults.low;
     const high = entry ? entry.high : defaults.high;
-    const value = entry && entry.value !== undefined && entry.value !== null ? entry.value : '';
+    const ref = entry || defaults;
+    const { upperOnly } = M.referenceOptions(ref, key);
+    const mode = labRangeMode(ref, key);
+    const last = !record && M.recordsWithIndicator(state, key)[0];
+    const lastEntry = last && M.getEntry(last, key);
+    const offerPrevious = lastEntry && !M.sameReference(lastEntry, ref, key);
+    const value = entry ? labInputText(entry.value) : '';
+    const options = (choices, selected) => choices.map(([v, label]) =>
+      `<option value="${esc(v)}"${selected === v ? ' selected' : ''}>${esc(label)}</option>`).join('');
     return `
       <div class="lab-field-row" data-lab-row="${key}">
         <div class="lab-field-name">
           <span class="lab-abbr">${key}</span>
-          <div><strong>${esc(meta.name)}</strong><small>${esc(meta.unit)}</small></div>
+          <div><strong>${esc(meta.name)}</strong><small>${esc(meta.unit)}${kindText ? ` · ${kindText}` : ''}</small></div>
         </div>
         <div class="lab-field-value">
-          <input type="text" inputmode="decimal" name="value_${key}" value="${esc(value)}" placeholder="—" autocomplete="off" aria-label="${esc(meta.name)} 数值">
-          <span class="lab-live-status tone-muted">未填</span>
+          <select name="op_${key}" aria-label="${esc(meta.name)} 结果符号">${options([['', '='], ['<', '<'], ['>', '>']], entry?.op || '')}</select>
+          <input type="text" inputmode="decimal" name="value_${key}" value="${esc(value)}" placeholder="未检查" autocomplete="off" aria-label="${esc(meta.name)} 数值">
+          <span class="lab-live-status tone-muted" aria-live="polite">未填</span>
         </div>
         <details class="lab-range-detail">
-          <summary><span>参考</span><span class="range-edit-text">${U.formatRange(low, high, key)}</span>${icon('chevron-down')}</summary>
+          <summary><span>参考</span><span class="range-edit-text">${esc(U.formatEntryRange(ref, key))}</span>${icon('chevron-down')}</summary>
           <div class="lab-range-edit">
-            <label><span>下限</span><input type="text" inputmode="decimal" name="low_${key}" value="${esc(low)}" aria-label="${esc(meta.name)}参考下限"></label>
-            <span class="range-dash">–</span>
-            <label><span>上限</span><input type="text" inputmode="decimal" name="high_${key}" value="${esc(high)}" aria-label="${esc(meta.name)}参考上限"></label>
+            <label><span>范围类型</span><select name="mode_${key}" aria-label="${esc(meta.name)} 参考范围类型">${options([['between', '下限 至 上限'], ['open', '下限 至 < 上限'], ['lt', '< 上限'], ['lte', '≤ 上限']], mode)}</select></label>
+            <label ${upperOnly ? 'hidden' : ''}><span>下限</span><input type="text" inputmode="decimal" name="low_${key}" value="${esc(labInputText(low))}" aria-label="${esc(meta.name)}参考下限"></label>
+            <label><span>上限</span><input type="text" inputmode="decimal" name="high_${key}" value="${esc(labInputText(high))}" aria-label="${esc(meta.name)}参考上限"></label>
+            ${offerPrevious ? `<button type="button" class="lab-range-copy" data-copy-range="${esc(last.id)}">使用上次范围 ${esc(U.formatEntryRange(lastEntry, key))} · ${esc(last.date)} ${esc(last.hospital || '')}</button>` : ''}
           </div>
         </details>
       </div>`;
@@ -2199,12 +2251,15 @@
             <label class="field"><span>医院 / 实验室</span><input type="text" name="recordHospital" maxlength="60" value="${esc(record ? record.hospital : state.profile.hospital || '')}" placeholder="例如：市第一人民医院" list="hospitalOptions"></label>
             <datalist id="hospitalOptions">${hospitalOptions.map((hospital) => `<option value="${esc(hospital)}">`).join('')}</datalist>
             <label class="field"><span>医生</span><input type="text" name="recordDoctor" maxlength="40" value="${esc(record ? record.doctor : state.profile.doctor || '')}" placeholder="选填"></label>
-            <label class="checkbox-field compact-checkbox"><input type="checkbox" name="recordFasting" ${record ? (record.fasting ? 'checked' : '') : 'checked'}><span class="checkbox-ui">${icon('check')}</span><span>空腹抽血</span></label>
+            <label class="field"><span>是否空腹</span><select name="recordFasting">
+              <option value="">未记录</option><option value="yes" ${record?.fasting===true?'selected':''}>空腹</option>
+              <option value="no" ${record?.fasting===false?'selected':''}>非空腹</option>
+            </select></label>
           </div>
         </section>
         <section class="form-section">
           <div class="form-section-heading"><h3>甲功指标</h3><span>至少填写一项，留空表示本次未检查</span></div>
-          <p class="unit-note">${icon('info')} 当前版本按上列常用单位记录。若你的化验单使用其他单位，请先咨询医生或检验科并确认换算方式，再统一单位录入，避免跨单位比较。</p>
+          <p class="unit-note">${icon('info')}<span>核对报告上的单位和参考范围。单位不同请先向检验科确认换算。报告有 &lt; 或 &gt; 时，先选符号再填数字，也可直接粘贴完整结果。点「参考」可改上下限。</span></p>
           <div class="lab-field-list">
             ${PRIMARY_INDICATORS.map((key) => labRowMarkup(key, record)).join('')}
           </div>
@@ -2226,7 +2281,7 @@
         <section class="form-section">
           <label class="field"><span>备注（选填）</span><textarea name="recordNote" rows="3" maxlength="500" placeholder="例如：这次复查时的心率、身体感受，或医生的简短说明">${esc(record ? record.note : '')}</textarea></label>
         </section>
-        <div class="form-privacy-note">${icon('lock')} 数据只保存在本机浏览器，不会上传。</div>
+        <div class="form-privacy-note">${icon('lock')} ${home?'保存到本机，自动与家庭电脑同步。':'数据只保存在本机浏览器，不会上传。'}</div>
       </form>`;
     const footer = `
       <button type="button" class="btn btn-ghost" data-close-layer>取消</button>
@@ -2242,50 +2297,77 @@
       initialFocus: 'input[name="recordDate"]',
       onMount: (layer) => {
         const form = layer.querySelector('#labForm');
+        form.addEventListener('click', (event) => {
+          const copy = event.target.closest('[data-copy-range]');
+          if (!copy) return;
+          const row = copy.closest('[data-lab-row]');
+          const key = row.dataset.labRow;
+          const previous = state.records.find((item) => item.id === copy.dataset.copyRange);
+          const ref = M.getEntry(previous, key);
+          if (!ref) return;
+          form.elements.namedItem(`mode_${key}`).value = labRangeMode(ref, key);
+          form.elements.namedItem(`low_${key}`).value = labInputText(ref.low);
+          form.elements.namedItem(`high_${key}`).value = labInputText(ref.high);
+          hideFormError(form);
+          updateLabRowStatus(row);
+          showToast(`已复制 ${key} 参考范围，请核对本次报告。`);
+        });
         form.addEventListener('input', (event) => {
           hideFormError(form);
           const row = event.target.closest('[data-lab-row]');
-          if (row) updateLabRowStatus(row);
+          if (!row) return;
+          const key = row.dataset.labRow;
+          if (event.target.name === `value_${key}`) {
+            const pasted = U.parseLabValue(event.target.value);
+            if (pasted?.op) {
+              row.querySelector(`[name="op_${key}"]`).value = pasted.op;
+              event.target.value = event.target.value.normalize('NFKC').trim().slice(1).trim();
+            }
+          }
+          updateLabRowStatus(row);
         });
         form.querySelectorAll('[data-lab-row]').forEach(updateLabRowStatus);
       }
     });
   }
 
+  function labInputText(value) {
+    const n = Number(value);
+    return n > 0 && n < 1e-6 ? n.toFixed(12).replace(/0+$/, '') : String(value);
+  }
+
+  // Live feedback and save share the same parser so the preview cannot disagree with the record.
+  function readLabRow(row) {
+    const key = row.dataset.labRow;
+    const field = (name) => row.querySelector(`[name="${name}_${key}"]`);
+    const valueInput = field('value');
+    const mode = field('mode').value;
+    const upperOnly = mode === 'lt' || mode === 'lte';
+    const highExclusive = mode === 'lt' || mode === 'open';
+    const reading = U.parseLabValue(valueInput.value, field('op').value);
+    const low = upperOnly ? { value: 0 } : U.parseLabValue(field('low').value);
+    const high = U.parseLabValue(field('high').value);
+    const validRange = low && high && !low.op && !high.op && low.value < high.value;
+    const ref = validRange ? { low: low.value, high: high.value, upperOnly, highExclusive } : null;
+    const empty = !valueInput.value.trim();
+    const entry = ref && reading ? { ...reading, ...ref, unit: INDICATORS[key].unit } : null;
+    return { key, empty, valueInput, upperOnly, ref, reading, entry };
+  }
+
   function updateLabRowStatus(row) {
     if (!row) return;
-    const key = row.getAttribute('data-lab-row');
-    const meta = INDICATORS[key];
-    if (!meta) return;
-    const valueInput = row.querySelector(`[name="value_${key}"]`);
-    const lowInput = row.querySelector(`[name="low_${key}"]`);
-    const highInput = row.querySelector(`[name="high_${key}"]`);
+    const { key, empty, valueInput, upperOnly, ref, reading, entry } = readLabRow(row);
+    row.querySelector(`[name="low_${key}"]`).closest('label').hidden = upperOnly;
     const statusEl = row.querySelector('.lab-live-status');
     const summaryEl = row.querySelector('.range-edit-text');
-    if (!valueInput || !statusEl) return;
-    const value = parseNumberInput(valueInput.value);
-    const low = parseNumberInput(lowInput ? lowInput.value : '');
-    const high = parseNumberInput(highInput ? highInput.value : '');
-    const rangeLow = Number.isFinite(low) ? low : meta.low;
-    const rangeHigh = Number.isFinite(high) ? high : meta.high;
-    if (summaryEl) summaryEl.textContent = U.formatRange(rangeLow, rangeHigh, key);
-    valueInput.classList.toggle('has-value', valueInput.value.trim() !== '');
-    if (valueInput.value.trim() === '') {
-      statusEl.className = 'lab-live-status tone-muted';
-      statusEl.textContent = '未填';
-      valueInput.removeAttribute('aria-invalid');
-      return;
-    }
-    if (!Number.isFinite(value) || !Number.isFinite(rangeLow) || !Number.isFinite(rangeHigh) || rangeLow >= rangeHigh) {
-      statusEl.className = 'lab-live-status tone-warn';
-      statusEl.textContent = '待核对';
-      valueInput.setAttribute('aria-invalid', 'true');
-      return;
-    }
-    valueInput.removeAttribute('aria-invalid');
-    const status = M.getStatus(value, rangeLow, rangeHigh);
-    statusEl.className = `lab-live-status tone-${toneForStatus(status)}`;
-    statusEl.textContent = M.statusCopy(status, key);
+    summaryEl.textContent = ref ? U.formatEntryRange(ref, key) : '请核对范围';
+    valueInput.classList.toggle('has-value', !empty);
+    valueInput.setAttribute('aria-invalid', !empty && !reading ? 'true' : 'false');
+    const status = entry && M.getStatus(entry.value, entry.low, entry.high, entry);
+    const bad = !empty && !entry;
+    statusEl.className = `lab-live-status tone-${bad ? 'warn' : toneForStatus(status)}`;
+    statusEl.textContent = bad ? '待核对' : M.statusCopy(status, key);
+    statusEl.title = status === 'unknown' ? '报告只给出界限，无法确定是否在参考范围内' : '';
   }
 
   function saveLabForm(form) {
@@ -2294,33 +2376,17 @@
     if (!U.isValidDateKey(date)) return showFormError(form, '请选择有效的检查日期。');
     if (date > todayKey()) return showFormError(form, '检查日期不能晚于今天。');
     const panel = {};
-    for (const key of INDICATOR_ORDER) {
-      const rawValue = formData.get(`value_${key}`);
-      if (rawValue === null || String(rawValue).trim() === '') continue;
-      const value = parseNumberInput(rawValue);
-      if (!Number.isFinite(value)) {
-        return showFormError(form, `${key} 的数值需要是大于或等于 0 的数字。`);
+    for (const row of form.querySelectorAll('[data-lab-row]')) {
+      const { key, empty, reading, entry } = readLabRow(row);
+      if (empty) continue;
+      if (!entry) {
+        const group = row.closest('details.advanced-labs');
+        if (group) group.open = true;
+        if (!reading) return showFormError(form, `${key} 的数值需要是大于或等于 0 的数字。符号仅支持 < 或 >，请核对原报告。`);
+        row.querySelector('.lab-range-detail').open = true;
+        return showFormError(form, `${key} 的参考范围下限应小于上限，且不能为负数。请填写数字，范围类型可单独选择。`);
       }
-      const meta = INDICATORS[key];
-      const fallback = state.settings.ranges[key] || { low: meta.low, high: meta.high };
-      const rawLow = formData.get(`low_${key}`);
-      const rawHigh = formData.get(`high_${key}`);
-      const low = parseNumberInput(rawLow);
-      const high = parseNumberInput(rawHigh);
-      const rangeLow = rawLow === null || String(rawLow).trim() === '' ? Number(fallback.low) : low;
-      const rangeHigh = rawHigh === null || String(rawHigh).trim() === '' ? Number(fallback.high) : high;
-      if (!Number.isFinite(rangeLow) || !Number.isFinite(rangeHigh)) {
-        return showFormError(form, `${key} 的参考范围需要填写数字，或留空使用默认参考范围。`);
-      }
-      if (rangeLow < 0 || rangeHigh < 0 || rangeLow >= rangeHigh) {
-        return showFormError(form, `${key} 的参考范围下限应小于上限，且不能为负数。`);
-      }
-      panel[key] = {
-        value,
-        low: rangeLow,
-        high: rangeHigh,
-        unit: meta.unit
-      };
+      panel[key] = entry;
     }
     if (!Object.keys(panel).length) return showFormError(form, '请至少填写一项检查结果。');
     const recordId = String(formData.get('recordId') || '');
@@ -2330,7 +2396,7 @@
       date,
       hospital: String(formData.get('recordHospital') || '').trim(),
       doctor: String(formData.get('recordDoctor') || '').trim(),
-      fasting: Boolean(formData.get('recordFasting')),
+      fasting: ({yes:true,no:false})[formData.get('recordFasting')] ?? null,
       panel,
       note: String(formData.get('recordNote') || '').trim(),
       createdAt: existing ? existing.createdAt : new Date().toISOString()
@@ -2340,7 +2406,7 @@
     } else {
       state.records.push(record);
     }
-    const abnormal = INDICATOR_ORDER.filter((key) => panel[key] && M.getStatus(panel[key].value, panel[key].low, panel[key].high) !== 'in-range').length;
+    const abnormal = Object.keys(panel).filter((key) => ['low', 'high'].includes(M.entryStatus(record, key))).length;
     const message = existing
       ? (abnormal ? '检查记录已更新，本次有指标偏离参考范围。' : '检查记录已更新。')
       : (abnormal ? `已保存。本次有 ${abnormal} 项指标偏离参考范围。` : '检查记录已保存。');
@@ -2350,31 +2416,140 @@
   /* ------------------------------------------------------------------------
      DAILY CHECK-IN MODAL
      ------------------------------------------------------------------------ */
-  function openDailyModal() {
-    const existing = M.latestDaily(state);
+  function dailyHistoryRow(entry) {
+    const symptoms = SYMPTOMS.filter((item) => entry.symptoms[item.key] > 0)
+      .map((item) => item.short + '·' + SEVERITY[entry.symptoms[item.key]].label);
+    const flags = FLAGS.filter((item) => entry.flags.includes(item.key)).map((item) => item.name);
+    const feeling = FEELINGS.find((item) => item.key === entry.feeling && item.key !== 'unrated');
+    const fields = [
+      feeling ? feeling.name : '',
+      entry.heartRate != null ? `心率 ${entry.heartRate} 次/分` : '',
+      entry.weight != null ? `体重 ${entry.weight} kg` : '',
+      entry.sleepHours != null ? `睡眠 ${entry.sleepHours} 小时` : ''
+    ].filter(Boolean);
+    return `<li>
+      <button type="button" class="wb-history-row" data-action="new-daily" data-date="${esc(entry.date)}">
+        <span class="wb-history-date">${esc(pageDateLabel(entry.date))}<small>${esc(U.weekdayCN(entry.date))}</small></span>
+        <span class="wb-history-copy">
+          ${fields.length ? `<strong>${esc(fields.join(' · '))}</strong>` : ''}
+          ${symptoms.length ? `<span>${esc(symptoms.join('　'))}</span>` : Object.keys(entry.symptoms).length ? '<span>勾选的症状均为无</span>' : ''}
+          ${flags.length ? `<span class="wb-history-flag">${icon('alert')}${esc(flags.join('、'))}</span>` : ''}
+          ${entry.note ? `<span class="wb-history-note">${esc(entry.note)}</span>` : ''}
+        </span>
+        <span class="wb-history-edit">${icon('edit')} 编辑</span>
+      </button></li>`;
+  }
+
+  function openDailyHistory() {
+    const today = todayKey();
+    const logs = state.daily.filter((entry) => entry.date <= today)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const week = Array.from({ length: 7 }, (_, idx) => U.dateKey(U.addDays(today, idx - 6)));
+    const recorded = new Set(logs.map((entry) => entry.date));
+    const weekButtons = week.map((date) => {
+      const done = recorded.has(date);
+      const label = `${dateWithWeekday(date)}，${done ? '查看或编辑' : '补记'}`;
+      return `<button type="button" class="wb-day${done ? ' has-log' : ''}" data-date="${date}" data-action="new-daily" aria-label="${esc(label)}">
+        <small>${date === today ? '今天' : U.weekdayCN(date)}</small>
+        <strong>${Number(date.slice(-2))}</strong>${icon(done ? 'check' : 'plus')}
+      </button>`;
+    }).join('');
+    const body = `
+      <div class="wb-history">
+        <div class="wb-history-top"><h3>最近 7 天</h3><span>已记录 ${week.filter((d) => recorded.has(d)).length} 天</span></div>
+        <div class="wb-week">${weekButtons}</div>
+        <div class="wb-lookup">
+          <label class="field"><span>选择其他日期</span>
+            <input type="date" name="historyDate" value="${U.dateKey(U.addDays(today, -1))}" max="${today}" required>
+          </label>
+          <button type="button" class="btn btn-primary" data-day-lookup>查看或补记</button>
+        </div>
+        <p role="alert" class="wb-lookup-error" hidden>请选择有效日期，不能晚于今天。</p>
+        <div class="wb-history-top"><h3>历史记录</h3><span>共 ${logs.length} 天</span></div>
+        ${logs.length ? '<ul class="wb-history-list"></ul>' : '<p class="wb-history-empty">还没有状态记录。选一个日期，从心率或感受开始。</p>'}
+        ${logs.length > 14 ? '<button type="button" class="btn btn-ghost wb-load-more" data-days-more>查看更早记录</button>' : ''}
+      </div>`;
+    openModal({
+      title: '状态历史与补记',
+      eyebrow: '每日状态',
+      subtitle: '选择日期可以查看、编辑或补记。每个日期保留一条记录。',
+      className: 'modal-wide',
+      sheetClass: 'wb-history-sheet',
+      initialFocus: '.modal-close',
+      body,
+      onMount(layer) {
+        const input = layer.querySelector('[name="historyDate"]');
+        const error = layer.querySelector('.wb-lookup-error');
+        const lookup = layer.querySelector('[data-day-lookup]');
+        const go = () => {
+          if (!U.isValidDateKey(input.value) || input.value > todayKey()) {
+            error.hidden = false;
+            input.focus();
+            return;
+          }
+          openDailyModal(input.value);
+        };
+        input.addEventListener('input', () => { error.hidden = true; });
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') { event.preventDefault(); go(); }
+        });
+        lookup.addEventListener('click', go);
+        const more = layer.querySelector('[data-days-more]');
+        const list = layer.querySelector('.wb-history-list');
+        let pageStart = 0;
+        const loadNext = () => {
+          const firstAdded = pageStart;
+          list.insertAdjacentHTML('beforeend', logs.slice(pageStart, pageStart + 14).map(dailyHistoryRow).join(''));
+          pageStart += 14;
+          if (more) more.hidden = pageStart >= logs.length;
+          if (firstAdded && list.children[firstAdded]) {
+            list.children[firstAdded].querySelector('button').focus({ preventScroll: true });
+          }
+        };
+        if (list) loadNext();
+        if (more) more.addEventListener('click', loadNext);
+      }
+    });
+  }
+
+  function dailyWarnings(flags) {
+    const warnings = [];
+    if (flags.includes('fever') || flags.includes('sore_throat')) warnings.push(bloodWarning);
+    if (flags.includes('jaundice') || flags.includes('dark_urine')) warnings.push(liverWarning);
+    if (flags.includes('rash')) warnings.push('广泛皮疹请立即就医，若出现唇舌或咽喉肿胀、喘不过气，请立即拨打 120。');
+    if (flags.includes('vision')) warnings.push('视力下降或视野缺损请立即到眼科急诊。');
+    return warnings.map((message) => `<p>${esc(message)}</p>`).join('');
+  }
+
+  function openDailyModal(date = todayKey()) {
+    if (!U.isValidDateKey(date) || date > todayKey()) return;
+    const isToday = date === todayKey();
+    const existing = M.latestDaily(state, date);
     const entry = existing || {
-      heartRate: '', weight: '', sleepHours: '', symptoms: {}, flags: [], feeling: 'okay', note: ''
+      heartRate: null, weight: null, sleepHours: null, symptoms: {}, flags: [], feeling: 'unrated', note: ''
     };
     const body = `
-      <form id="dailyForm" class="modal-form daily-form" novalidate>
+      <form id="dailyForm" class="modal-form daily-form" data-date="${date}" novalidate>
         <div class="form-error" hidden></div>
-        <div class="daily-modal-intro">
-          <span class="daily-modal-date">${U.formatDate(todayKey(), { year: true })} · ${U.weekdayCN(todayKey())}</span>
-          <p>所有项目都可以跳过。记录的作用是帮助你回看变化，而不是给自己打分。</p>
+        <div class="wb-date-bar">
+          <div><strong>${esc(U.formatDate(date))} · ${esc(U.weekdayCN(date))}</strong>
+            <span>${existing ? '已载入这一天的记录' : '未填写的项目将留空'}</span>
+          </div>
+          <button class="btn btn-secondary" data-history-switch type="button">${icon('calendar')}历史与补记</button>
         </div>
         <section class="form-section">
-          <div class="form-section-heading"><h3>今天的身体数据</h3><span>选填</span></div>
+          <div class="form-section-heading"><h3>身体数据</h3><span>选填</span></div>
           <div class="vitals-form-grid">
-            <label class="vitals-input"><span class="vitals-input-icon">${icon('heart')}</span><span class="vitals-input-copy"><span>静息心率</span><span class="inline-input"><input type="number" name="dailyHeartRate" min="25" max="250" step="1" value="${entry.heartRate || ''}" placeholder="—"><small>bpm</small></span></span></label>
-            <label class="vitals-input"><span class="vitals-input-icon">${icon('scale')}</span><span class="vitals-input-copy"><span>体重</span><span class="inline-input"><input type="number" name="dailyWeight" min="20" max="300" step="0.1" value="${entry.weight || ''}" placeholder="—"><small>kg</small></span></span></label>
-            <label class="vitals-input"><span class="vitals-input-icon">${icon('moon')}</span><span class="vitals-input-copy"><span>睡眠时长</span><span class="inline-input"><input type="number" name="dailySleep" min="0" max="24" step="0.1" value="${entry.sleepHours || ''}" placeholder="—"><small>小时</small></span></span></label>
+            <label class="vitals-input"><span class="vitals-input-icon">${icon('heart')}</span><span class="vitals-input-copy"><span>静息心率</span><span class="inline-input"><input type="number" name="dailyHeartRate" inputmode="numeric" min="20" max="300" step="1" value="${entry.heartRate ?? ''}" placeholder="—"><small>bpm</small></span></span></label>
+            <label class="vitals-input"><span class="vitals-input-icon">${icon('scale')}</span><span class="vitals-input-copy"><span>体重</span><span class="inline-input"><input type="number" name="dailyWeight" inputmode="decimal" min="20" max="300" step="any" value="${entry.weight ?? ''}" placeholder="—"><small>kg</small></span></span></label>
+            <label class="vitals-input"><span class="vitals-input-icon">${icon('moon')}</span><span class="vitals-input-copy"><span>睡眠时长</span><span class="inline-input"><input type="number" name="dailySleep" inputmode="decimal" min="0" max="24" step="any" value="${entry.sleepHours ?? ''}" placeholder="—"><small>小时</small></span></span></label>
           </div>
         </section>
         <section class="form-section">
-          <div class="form-section-heading"><h3>身体感受</h3><span>0 无 · 1 轻 · 2 中 · 3 重</span></div>
+          <div class="form-section-heading"><h3>身体感受</h3><button type="button" class="text-button" data-clear-symptoms>清除选择</button></div>
           <div class="symptom-grid">
             ${SYMPTOMS.map((symptom) => {
-              const current = Number(entry.symptoms && entry.symptoms[symptom.key]) || 0;
+              const current = entry.symptoms[symptom.key];
               return `<div class="symptom-input-row">
                 <span class="symptom-input-name">${esc(symptom.name)}</span>
                 <div class="severity-picker" role="radiogroup" aria-label="${esc(symptom.name)}严重程度">
@@ -2389,8 +2564,8 @@
           </div>
         </section>
         <section class="form-section">
-          <div class="form-section-heading"><h3>整体感觉</h3><span>凭直觉选择就好</span></div>
-          <div class="feeling-picker">
+          <div class="form-section-heading"><h3>整体感觉</h3><span>选填</span></div>
+          <div class="feeling-picker" role="radiogroup" aria-label="整体感觉">
             ${FEELINGS.map((feeling) => `
               <label class="feeling-option">
                 <input type="radio" name="dailyFeeling" value="${feeling.key}" ${entry.feeling === feeling.key ? 'checked' : ''}>
@@ -2399,167 +2574,271 @@
           </div>
         </section>
         <section class="form-section safety-check-section">
-          <div class="form-section-heading"><h3>需要尽快关注的情况</h3><span>如有，请及时联系医生</span></div>
-          <p class="safety-check-intro">服用抗甲状腺药物期间，以下情况不宜只做记录后继续等待。请尽快联系医生或就医，并告知正在使用的药物。</p>
+          <div class="form-section-heading"><h3>需要就医的情况</h3></div>
+          <p class="safety-check-intro">${emergencyWarning}</p>
           <div class="flag-options">
             ${FLAGS.map((flag) => `
               <label class="flag-option">
-                <input type="checkbox" name="flag_${flag.key}" value="${flag.key}" ${(entry.flags || []).includes(flag.key) ? 'checked' : ''}>
+                <input type="checkbox" name="flag_${flag.key}" value="${flag.key}" ${entry.flags.includes(flag.key) ? 'checked' : ''}>
                 <span class="flag-checkbox">${icon('check')}</span>
                 <span><strong>${esc(flag.name)}</strong><small>${esc(flag.hint)}</small></span>
               </label>`).join('')}
           </div>
+          <div class="wb-safety-response" role="alert"></div>
         </section>
         <section class="form-section">
-          <label class="field"><span>今天想特别记下什么？（选填）</span><textarea name="dailyNote" rows="3" maxlength="400" placeholder="例如：午后心悸明显，休息 20 分钟后缓解">${esc(entry.note || '')}</textarea></label>
+          <label class="field"><span>补充记录（选填）</span><textarea name="dailyNote" rows="3" maxlength="400" placeholder="例如，午后心悸，休息 20 分钟后缓解">${esc(entry.note || '')}</textarea></label>
         </section>
-        <div class="form-privacy-note">${icon('lock')} 同一天再次打卡会更新今天的记录。</div>
       </form>`;
     openModal({
-      title: existing ? '更新今日状态' : '今日状态打卡',
+      title: isToday ? (existing ? '更新今日状态' : '今日状态打卡') : (existing ? '编辑历史状态' : '补记身体状态'),
       eyebrow: '每日状态',
-      subtitle: '静息心率建议在安静休息 5–10 分钟后测量。',
+      subtitle: '尽量在安静休息后测量静息心率。出现紧急情况请先就医。',
       className: 'modal-wide',
       sheetClass: 'daily-sheet',
+      initialFocus: '.modal-close',
       body,
-      footer: `<button type="button" class="btn btn-ghost" data-close-layer>取消</button><button type="submit" form="dailyForm" class="btn btn-primary">${icon('check')}${existing ? '保存更新' : '保存今日状态'}</button>`,
+      footer: `${existing ? `<button type="button" class="btn btn-ghost wb-delete" data-delete-day aria-label="删除当天的状态记录">${icon('trash')}<span>删除</span></button>` : ''}<button type="button" class="btn btn-ghost" data-close-layer>取消</button><button type="submit" form="dailyForm" class="btn btn-primary">${icon('check')}${existing ? '保存更新' : isToday ? '保存今日状态' : '保存补记'}</button>`,
       onMount: (layer) => {
         const form = layer.querySelector('#dailyForm');
+        const snapshot = () => JSON.stringify(Array.from(new FormData(form)));
+        const initial = snapshot();
         form.addEventListener('input', () => hideFormError(form));
+        const response = form.querySelector('.wb-safety-response');
+        const displayWarnings = () => {
+          const flags = Array.from(form.querySelectorAll('.flag-option input:checked'), (el) => el.value);
+          response.innerHTML = flags.length ? '<strong>如果现在仍有这些情况</strong>' + dailyWarnings(flags) : '';
+        };
+        form.querySelector('.flag-options').addEventListener('change', displayWarnings);
+        displayWarnings();
+        form.querySelector('[data-clear-symptoms]').addEventListener('click', () => {
+          form.querySelectorAll('.symptom-grid input').forEach((input) => { input.checked = false; });
+        });
+        form.querySelector('[data-history-switch]').addEventListener('click', async () => {
+          if (snapshot() !== initial && !(await confirmDialog({
+            title: '放弃本次修改？', message: '切换日期会丢失尚未保存的内容。', confirmLabel: '放弃并切换'
+          }))) return;
+          if (!modalStack.some((item) => item.layer === layer)) return;
+          if (modalStack.some((item) => item.layer.querySelector('.wb-history-sheet'))) closeModal(layer);
+          else { closeAllModals(); openDailyHistory(); }
+        });
+        const remove = layer.querySelector('[data-delete-day]');
+        if (remove) remove.addEventListener('click', async () => {
+          const confirmed = await confirmDialog({
+            title: '删除这一天的记录？',
+            message: `将删除 ${U.formatDate(date)} 的身体数据、症状和备注。不能自动撤销。`,
+            confirmLabel: '删除记录'
+          });
+          if (!confirmed) return;
+          state.daily = state.daily.filter((item) => item.date !== date);
+          finishSave('已删除当天的状态记录。');
+        });
       }
     });
   }
 
   function saveDailyForm(form) {
+    const date = form.dataset.date;
+    if (!U.isValidDateKey(date) || date > todayKey()) return showFormError(form, '请选择不晚于今天的日期。');
     const formData = new FormData(form);
     const parseOptional = (name, min, max, label) => {
+      const input = form.elements.namedItem(name);
       const raw = String(formData.get(name) || '').trim();
-      if (!raw) return null;
+      if (!raw && !input.validity.badInput) return null;
       const value = Number(raw);
-      if (!Number.isFinite(value) || value < min || value > max) {
-        showFormError(form, `${label}数值需在 ${min}–${max} 之间，或留空不填。`);
+      if (input.validity.badInput || !Number.isFinite(value) || value < min || value > max) {
+        showFormError(form, `${label}需在 ${min} 至 ${max} 之间，未测量可留空。`);
         return NaN;
       }
       return value;
     };
-    const heartRate = parseOptional('dailyHeartRate', 25, 250, '心率');
+    const heartRate = parseOptional('dailyHeartRate', 20, 300, '静息心率');
     if (Number.isNaN(heartRate)) return;
+    if (heartRate !== null && !Number.isInteger(heartRate)) return showFormError(form, '静息心率请填写整数。');
     const weight = parseOptional('dailyWeight', 20, 300, '体重');
     if (Number.isNaN(weight)) return;
-    const sleepHours = parseOptional('dailySleep', 0, 24, '睡眠');
+    const sleepHours = parseOptional('dailySleep', 0, 24, '睡眠时长');
     if (Number.isNaN(sleepHours)) return;
     const symptoms = {};
     SYMPTOMS.forEach((symptom) => {
-      const selected = form.querySelector(`input[name="sym_${symptom.key}"]:checked`);
-      symptoms[symptom.key] = selected ? Number(selected.value) : 0;
+      const chosen = formData.get(`sym_${symptom.key}`);
+      if (chosen !== null) symptoms[symptom.key] = Number(chosen);
     });
     const flags = FLAGS.filter((flag) => Boolean(formData.get(`flag_${flag.key}`))).map((flag) => flag.key);
-    const feelingOption = form.querySelector('input[name="dailyFeeling"]:checked');
-    const existing = M.latestDaily(state);
+    const feeling = formData.get('dailyFeeling') || 'unrated';
+    const note = String(formData.get('dailyNote') || '').trim();
+    if ([heartRate, weight, sleepHours].every((item) => item === null) &&
+        !Object.keys(symptoms).length && !flags.length && !note && feeling === 'unrated') {
+      return showFormError(form, '至少填写一项身体数据、感受、关注情况或备注。');
+    }
+    const existing = M.latestDaily(state, date);
     const entry = {
       id: existing ? existing.id : U.uid('daily'),
-      date: todayKey(),
-      heartRate,
-      weight,
-      sleepHours,
-      symptoms,
-      flags,
-      feeling: feelingOption ? feelingOption.value : 'okay',
-      note: String(formData.get('dailyNote') || '').trim(),
+      date, heartRate, weight, sleepHours, symptoms, flags, feeling, note,
       createdAt: existing ? existing.createdAt : new Date().toISOString()
     };
-    if (existing) {
-      state.daily = state.daily.map((item) => item.id === existing.id ? entry : item);
-    } else {
-      state.daily.push(entry);
+    if (existing) state.daily = state.daily.map((item) => item.date === date ? entry : item);
+    else state.daily.push(entry);
+    const message = date === todayKey() ? '今日状态已记录。' : `已保存 ${pageDateLabel(date)} 的状态。`;
+    const saved = finishSave(message);
+    if (saved && flags.length && date === todayKey()) {
+      openModal({
+        title: '如有以下情况，请立即就医',
+        eyebrow: '用药与安全',
+        className: 'modal-narrow',
+        body: `<div class="wb-safety-response">${dailyWarnings(flags)}<p>${emergencyWarning}</p></div>`,
+        footer: `<a class="btn btn-secondary" href="#/learn">查看就医提示</a><button type="button" class="btn btn-primary" data-close-layer>知道了</button>`
+      });
     }
-    finishSave(flags.length ? '今日状态已保存。你记录了需要关注的情况，请尽快联系医生。' : '今日状态已记录。', { tone: flags.length ? 'warning' : 'success' });
   }
 
   /* ------------------------------------------------------------------------
      MEDICATION MODAL
      ------------------------------------------------------------------------ */
-  function openMedicationModal(medId) {
+  function openMedicationModal(medId, operation = 'edit') {
     const med = medId ? state.medications.find((item) => item.id === medId) : null;
+    if (medId && !med) return;
+    const adjusting = operation === 'adjust';
+    const resuming = operation === 'resume';
+    const branching = adjusting || resuming;
+    const editing = !!med && !branching;
+    const today = todayKey();
     const times = ['', '', ''];
-    if (med && med.schedule) med.schedule.slice(0, 3).forEach((dose, index) => { times[index] = dose.time; });
+    if (med) med.schedule.forEach((dose, index) => { times[index] = dose.time; });
+    const lastLog = med && latestDoseLog(med);
+    const tomorrow = U.dateKey(U.addDays(today, 1));
+    const startDate = editing ? med.startDate : adjusting && (lastLog === today || med.startDate === today) ? tomorrow : today;
+    const mode = operation === 'history' ? 'history'
+      : med && med.paused ? 'paused'
+      : !med ? 'timed'
+      : med.schedule.length ? (times[0] ? 'timed' : 'daily')
+      : (editing && !med.active ? 'history' : 'plan');
+    const active = !editing || med.active;
+    const category = med && med.category;
+    const categories = category && !MED_CATEGORIES.includes(category) ? MED_CATEGORIES.concat([category]) : MED_CATEGORIES;
+    const modeLabels = { timed: '按时间打卡', daily: '每日一次，不指定时间', plan: '只记计划，不打卡', history: '仅补记历史剂量', paused: '记录停药区间' };
+    const options = branching ? ['timed', 'daily', 'plan'] : ['timed', 'daily', 'plan', 'history', 'paused'];
     const body = `
       <form id="medForm" class="modal-form" novalidate>
         <div class="form-error" hidden></div>
         <input type="hidden" name="medId" value="${esc(med ? med.id : '')}">
+        <input type="hidden" name="medOperation" value="${operation}">
+        ${branching ? `<div class="rx-from">原计划　<strong>${esc(med.name)} · ${esc(med.amount || '剂量未记录')}</strong><p>${adjusting ? '原计划将保留到新方案开始的前一天。' : '将新建一段用药记录，保留之前的停药间隔。'}</p></div>` : ''}
         <section class="form-section">
-          <div class="form-section-heading"><h3>药物信息</h3><span>以医生处方为准</span></div>
           <div class="form-grid two-col">
-            <label class="field"><span>药物名称 <em>*</em></span><input type="text" name="medName" maxlength="60" value="${esc(med ? med.name : '')}" placeholder="例如：甲巯咪唑片" required></label>
-            <label class="field"><span>商品名 / 备注名</span><input type="text" name="medBrand" maxlength="40" value="${esc(med ? med.brand : '')}" placeholder="选填，例如：赛治"></label>
-            <label class="field"><span>类别</span><select name="medCategory">${MED_CATEGORIES.map((category) => `<option value="${category}" ${med && med.category === category ? 'selected' : ''}>${esc(category)}</option>`).join('')}</select></label>
-            <label class="field"><span>每次剂量</span><input type="text" name="medAmount" maxlength="40" value="${esc(med ? med.amount : '')}" placeholder="例如：1 片（10 mg）"></label>
-            <div class="field full"><span>服用时间</span><div class="time-input-grid">${times.map((time, index) => `<label class="time-input"><span>${index === 0 ? '第一次' : index === 1 ? '第二次' : '第三次'}</span><input type="time" name="medTime" value="${esc(time)}" aria-label="第 ${index + 1} 次服药时间"></label>`).join('')}</div><small class="field-hint">至少填写一个时间；不需要的时段留空。</small></div>
-            <label class="field"><span>开始日期</span><input type="date" name="medStartDate" value="${esc(med ? med.startDate : todayKey())}"></label>
-            <label class="field"><span>服用说明</span><input type="text" name="medInstruction" maxlength="100" value="${esc(med ? med.instruction : '')}" placeholder="例如：早餐后服用"></label>
-            <label class="checkbox-field full"><input type="checkbox" name="medActive" ${!med || med.active !== false ? 'checked' : ''}><span class="checkbox-ui">${icon('check')}</span><span>目前仍按医嘱服用</span></label>
-            <label class="field full"><span>备注</span><textarea name="medNote" rows="2" maxlength="300" placeholder="选填">${esc(med ? med.note : '')}</textarea></label>
+            <label class="field"><span>药物名称 <em>*</em></span><input type="text" name="medName" maxlength="60" value="${esc(med ? med.name : '')}" placeholder="如甲巯咪唑片" ${branching ? 'readonly' : ''} required></label>
+            <label class="field"><span>商品名 / 备注名</span><input type="text" name="medBrand" maxlength="40" value="${esc(med ? med.brand : '')}" placeholder="如赛治"></label>
+            <label class="field"><span>类别</span><select name="medCategory">${categories.map((item) => `<option value="${esc(item)}" ${item === category ? 'selected' : ''}>${esc(item)}</option>`).join('')}</select></label>
+            <label class="field"><span>记录方式</span><select name="medMode">${options.map((key) => `<option value="${key}" ${mode === key ? 'selected' : ''}>${modeLabels[key]}</option>`).join('')}</select></label>
+            <label class="field" data-rx-amount><span>${adjusting ? '新剂量' : '剂量与单位'}</span><input type="text" name="medAmount" maxlength="40" value="${esc(med && !med.paused && !adjusting ? med.amount : '')}" placeholder="请照抄医嘱中的剂量"></label>
+            <label class="field"><span>${branching ? '新方案开始日' : '开始日期'} <em>*</em></span><input type="date" name="medStartDate" value="${esc(startDate)}" required></label>
+            <div class="field full" data-rx-times><span>服用时间</span><div class="time-input-grid">${times.map((time, index) => `<label class="time-input"><span>第 ${index+1} 次</span><input type="time" name="medTime" value="${esc(time)}" aria-label="第 ${index + 1} 次服药时间"></label>`).join('')}</div><small class="field-hint">按医嘱添加时刻。每天一次且没有固定时间时，可改选「每日一次，不指定时间」。</small></div>
+            <label class="checkbox-field full" data-rx-active><input type="checkbox" name="medActive" ${active ? 'checked' : ''}><span class="checkbox-ui">${icon('check')}</span><span>持续使用，不设置结束日期</span></label>
+            <label class="field full" data-rx-end><span>结束日期（不含当天）</span><input type="date" name="medEndDate" value="${esc(editing && med.endDate || (lastLog === today ? tomorrow : today))}"><small class="field-hint">填写停用或换方案的第一天。补记停药区间时，填写恢复用药的第一天。</small></label>
+            <label class="field full" data-rx-instruction><span>服用说明</span><input type="text" name="medInstruction" maxlength="100" value="${esc(med && !branching ? med.instruction : '')}" placeholder="餐前或餐后、交替用量等"></label>
+            <label class="field full"><span>备注</span><textarea name="medNote" rows="2" maxlength="300" placeholder="可记录调整原因、症状、医生交代的事项">${esc(editing ? med.note : '')}</textarea></label>
           </div>
         </section>
-        <div class="med-form-note">${icon('shield')} 蝶迹不会判断剂量是否合适，也不会提供停药建议。所有调整请咨询医生。</div>
+        <div class="med-form-note">${icon('shield')} ${editing && med.active ? '修改此处会更正整段记录。医生更改剂量时，请用「记录调量」来保留原方案。' : '只记录已确认的医嘱。请勿根据打卡状态自行调整用量或补服。'}</div>
       </form>`;
     const footer = `
-      ${med ? `<button type="button" class="btn btn-danger-ghost delete-in-modal" data-action="delete-med" data-id="${esc(med.id)}">${icon('trash')}删除记录</button>` : ''}
+      ${editing ? `<button type="button" class="btn btn-danger-ghost delete-in-modal" data-action="delete-med" data-id="${esc(med.id)}">${icon('trash')}删除记录</button>` : ''}
       <button type="button" class="btn btn-ghost" data-close-layer>取消</button>
-      <button type="submit" form="medForm" class="btn btn-primary">${icon('check')}${med ? '保存修改' : '添加药物'}</button>`;
+      <button type="submit" form="medForm" class="btn btn-primary">${icon('check')}${branching ? '保存新方案' : '保存记录'}</button>`;
     openModal({
-      title: med ? '编辑用药' : '添加药物',
-      eyebrow: '用药计划',
-      subtitle: '只记录医生已经开具的药物与服用方式。',
-      className: 'modal-narrow',
-      body,
-      footer,
-      initialFocus: 'input[name="medName"]',
+      title: adjusting ? '记录医嘱调量' : resuming ? '登记恢复用药' : editing ? '编辑用药记录' : operation === 'history' ? '补记用药历史' : '添加药物',
+      className: 'modal-narrow rx-editor',
+      body, footer,
+      initialFocus: branching ? 'input[name="medAmount"]' : 'input[name="medName"]',
       onMount: (layer) => {
         const form = layer.querySelector('#medForm');
+        function showFields() {
+          const value = form.elements.medMode.value;
+          const archived = ['history', 'paused'].includes(value);
+          form.querySelector('[data-rx-amount]').hidden = value === 'paused';
+          form.querySelector('[data-rx-instruction]').hidden = value === 'paused';
+          form.querySelector('[data-rx-times]').hidden = value !== 'timed';
+          form.querySelector('[data-rx-active]').hidden = archived || branching;
+          form.querySelector('[data-rx-end]').hidden = !archived && form.elements.medActive.checked;
+        }
+        showFields();
         form.addEventListener('input', () => hideFormError(form));
+        form.addEventListener('change', showFields);
       }
     });
   }
 
   function saveMedicationForm(form) {
     const formData = new FormData(form);
-    const name = String(formData.get('medName') || '').trim();
-    if (!name) return showFormError(form, '请填写药物名称。');
-    const timeInputs = Array.from(form.querySelectorAll('input[name="medTime"]'));
-    const times = [...new Set(timeInputs.map((input) => input.value).filter(Boolean))].sort();
-    if (!times.length) return showFormError(form, '请至少填写一个服药时间。');
-    if (times.length > 3) return showFormError(form, '最多记录三个服药时间，请分开添加其他药物。');
-    const startDate = String(formData.get('medStartDate') || '');
-    if (!U.isValidDateKey(startDate)) return showFormError(form, '请选择有效的开始日期。');
-    const existingId = String(formData.get('medId') || '');
-    const existing = existingId ? state.medications.find((item) => item.id === existingId) : null;
-    const amount = String(formData.get('medAmount') || '').trim();
-    const active = Boolean(formData.get('medActive'));
-    let endDate = '';
-    if (!active) {
-      if (existing && existing.active === false) endDate = existing.endDate || '';
-      else endDate = startDate > todayKey() ? startDate : todayKey();
-    }
-    const med = {
-      id: existing ? existing.id : U.uid('med'),
-      name,
-      brand: String(formData.get('medBrand') || '').trim(),
-      category: String(formData.get('medCategory') || '其他'),
-      amount,
-      schedule: times.map((time) => ({ time, amount: amount || '按医嘱' })),
-      instruction: String(formData.get('medInstruction') || '').trim(),
-      startDate,
-      endDate,
-      active,
-      note: String(formData.get('medNote') || '').trim()
-    };
+    const field = (name) => String(formData.get(name) || '').trim();
+    const invalid = (message) => showFormError(form, message);
+    const mode = field('medMode');
+    const paused = mode === 'paused';
+    const active = !paused && mode !== 'history' && formData.has('medActive');
+    const name = field('medName');
+    const operation = field('medOperation');
+    const adjusting = operation === 'adjust';
+    const branching = adjusting || operation === 'resume';
+    const existingId = field('medId');
+    const existing = existingId && state.medications.find((item) => item.id === existingId);
+    const editing = existing && !branching;
+    if (existingId && !existing) return invalid('该记录已变更，请重新打开。');
+    if (!name) return invalid('请填写药物名称。');
+    const startDate = field('medStartDate');
+    const endDate = active ? '' : field('medEndDate');
+    if (!U.isValidDateKey(startDate)) return invalid('请选择有效的开始日期。');
+    if (!active && (!U.isValidDateKey(endDate) || endDate < startDate)) return invalid('请填写结束日期，不能早于开始日期。');
+    if (['paused', 'history'].includes(mode) && endDate === startDate) return invalid('日期区间不含结束当天。只记一天时，请将结束日期选为次日。');
+    if (adjusting && startDate <= existing.startDate) return invalid('新方案应晚于原方案开始日。若同日更正，请直接编辑原记录。');
+    if (operation === 'resume' && startDate < existing.endDate) return invalid('恢复日期不能早于原方案结束日期。');
+    const times = mode === 'daily' ? [''] : mode === 'timed' ? formData.getAll('medTime').filter(Boolean).sort() : [];
+    if (mode === 'timed' && !times.length) return invalid('请填写打卡时间，或在「记录方式」中选择不指定时间。');
+    if (new Set(times).size !== times.length) return invalid('同一时刻填写了多次，请逐项核对。');
+    const amount = paused ? '暂停' : field('medAmount');
+    if (branching && !amount) return invalid('请填写本次医嘱规定的剂量。');
+    const schedule = times.map((time) => {
+      const previous = editing && existing.schedule.find((dose) => dose.time === time);
+      const keep = previous && amount === existing.amount;
+      return { time, amount: (keep && previous.amount) || amount || '按医嘱' };
+    });
     if (existing) {
-      state.medications = state.medications.map((item) => item.id === existing.id ? med : item);
+      const last = latestDoseLog(existing);
+      if (adjusting && last && startDate <= last) return invalid('原方案在' + U.formatDate(last) + '还有打卡。请确认医嘱生效日，或先更正打卡。');
+      if (editing && last) {
+        const lost = Object.keys(state.medLogs).some((day) => Object.keys(state.medLogs[day]).some((key) =>
+          key.startsWith(existing.id + '|') && (day < startDate || (endDate && day >= endDate) || !times.includes(key.slice(existing.id.length+1)))
+        ));
+        if (lost) return invalid('修改后会丢失已有打卡。请核对起止日、打卡时间，或使用「记录调量」留存旧方案。');
+        if (existing.active && amount !== existing.amount) return invalid('该计划已有打卡，请从「记录调量」新增一段医嘱，保留原剂量。');
+      }
+    }
+
+    const med = {
+      id: editing ? existing.id : U.uid('med'),
+      name,
+      brand: field('medBrand'),
+      category: field('medCategory') || '其他',
+      amount, schedule,
+      instruction: paused ? '' : field('medInstruction'),
+      startDate, endDate, active, paused,
+      note: field('medNote')
+    };
+    const overlap = state.medications.some((m) => {
+      if (m === existing || medicationNameKey(m) !== medicationNameKey(med)) return false;
+      if (!m.active && (!m.endDate || m.startDate === m.endDate)) return false;
+      return (!endDate || m.startDate < endDate) && (m.active || startDate < m.endDate);
+    });
+    if (overlap && startDate !== endDate) return invalid('该药已有重叠的用药或停药日期。请核对日期，或从原方案选择「记录调量」。');
+    if (editing) {
+      state.medications = state.medications.map((item) => item === existing ? med : item);
     } else {
+      if (adjusting) {
+        existing.active = false;
+        existing.endDate = startDate;
+      }
       state.medications.push(med);
     }
-    finishSave(existing ? '用药信息已更新。' : '药物已添加。');
+    finishSave(branching ? '新方案已保存，原方案仍可回看。' : '已保存用药记录。');
   }
 
   /* ------------------------------------------------------------------------
@@ -2662,7 +2941,8 @@
   function openRecordDetails(recordId) {
     const record = state.records.find((item) => item.id === recordId);
     if (!record) { showToast('没有找到这条记录，可能已被删除。', 'warning'); return; }
-    const previous = M.previousRecord(state, record);
+    const history = M.sortedRecords(state, false);
+    const older = history.slice(history.findIndex((item) => item.id === record.id) + 1);
     const entries = INDICATOR_ORDER.filter((key) => M.getEntry(record, key));
     const summary = M.corePanelSummary(record);
     const body = `
@@ -2676,7 +2956,7 @@
           <div class="record-detail-heading">
             <span class="record-detail-eyebrow">检查记录</span>
             <h3>${esc(record.hospital || '未填写医院 / 实验室')}</h3>
-            <p>${esc(pageDateLabel(record.date))}${record.doctor ? ` · ${esc(record.doctor)}` : ''}${record.fasting ? ' · 空腹' : ''}</p>
+            <p>${esc(pageDateLabel(record.date))}${record.doctor ? ` · ${esc(record.doctor)}` : ''}${record.fasting === true ? ' · 空腹' : record.fasting === false ? ' · 非空腹' : ''}</p>
           </div>
           <div class="record-detail-summary">
             ${coreResultPill(summary, true)}
@@ -2690,14 +2970,14 @@
             const entry = record.panel[key];
             const status = M.entryStatus(record, key);
             const ref = M.getReference(record, key);
-            const previousValue = previous ? M.getValue(previous, key) : null;
+            const previous = older.find((item) => M.getEntry(item, key));
             return `
               <div class="detail-metric-row">
                 <span class="detail-metric-name"><strong>${key}</strong><small>${esc(meta.name)}</small></span>
-                <span class="detail-metric-reading">${U.formatNumber(entry.value, key)}<small>${esc(meta.unit)}</small></span>
-                <span class="detail-metric-ref">${U.formatRange(ref.low, ref.high, key)}</span>
+                <span class="detail-metric-reading">${esc(U.formatEntry(entry, key))}<small>${esc(meta.unit)}</small></span>
+                <span class="detail-metric-ref">${esc(U.formatEntryRange(ref, key))}</span>
                 <span>${statusPill(status, key)}</span>
-                <span class="detail-metric-delta">${deltaMarkup(key, entry.value, previousValue, meta.unit)}</span>
+                <span class="detail-metric-delta">${labDelta(key, record, previous)}</span>
               </div>`;
           }).join('')}
         </div>
@@ -2821,13 +3101,15 @@
       sheetClass: 'more-sheet',
       body: `
         <div class="more-grid">
+          <a href="#/records" class="more-link"><span class="more-icon">${icon('records')}</span><div><strong>检查记录</strong><span>查看或编辑化验单</span></div>${icon('chevron-right')}</a>
+          <a href="#/journey" class="more-link"><span class="more-icon">${icon('activity')}</span><div><strong>病程回顾</strong><span>对照化验、用药和病史</span></div>${icon('chevron-right')}</a>
           <a href="#/visits" class="more-link"><span class="more-icon">${icon('calendar')}</span><div><strong>复查与就诊</strong><span>准备下一次复查</span></div>${icon('chevron-right')}</a>
-          <a href="#/summary" class="more-link"><span class="more-icon">${icon('file')}</span><div><strong>就诊摘要</strong><span>生成一页沟通材料</span></div>${icon('chevron-right')}</a>
+          <a href="#/summary" class="more-link"><span class="more-icon">${icon('file')}</span><div><strong>就诊摘要</strong><span>打印或复制沟通材料</span></div>${icon('chevron-right')}</a>
           <a href="#/learn" class="more-link"><span class="more-icon">${icon('book')}</span><div><strong>健康知识</strong><span>用药安全与常见问题</span></div>${icon('chevron-right')}</a>
           <a href="#/settings" class="more-link"><span class="more-icon">${icon('settings')}</span><div><strong>个人与设置</strong><span>档案、参考范围与备份</span></div>${icon('chevron-right')}</a>
         </div>
         <button type="button" class="more-daily-action" data-action="new-daily">${icon('activity')}<span>记录今日身体状态</span>${icon('arrow-right')}</button>
-        <p class="more-privacy">${icon('lock')}所有数据仅保存在本机 · 不是紧急医疗服务</p>`
+        <p class="more-privacy">${icon('lock')}${home?'仅在家庭网络同步':'所有数据仅保存在本机'} · 不是紧急医疗服务</p>`
     });
     layer.querySelectorAll('a[href^="#/"]').forEach((link) => {
       link.addEventListener('click', () => closeAllModals());
@@ -2855,7 +3137,7 @@
     const payload = {
       format: 'jkc-backup',
       app: '蝶迹',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       data: state
     };
@@ -2885,18 +3167,36 @@
     M.sortedRecords(state, false).forEach((record) => {
       INDICATOR_ORDER.forEach((key) => {
         if (!M.getEntry(record, key)) return;
-        const value = M.getValue(record, key);
+        const entry = M.getEntry(record, key);
+        const value = (entry.op || '') + labInputText(entry.value);
         const ref = M.getReference(record, key);
         const status = M.entryStatus(record, key);
         rows.push([
           record.date, record.hospital || '', record.doctor || '', key, value, INDICATORS[key].unit,
-          ref.low, ref.high, M.statusCopy(status, key), record.note || ''
+          ref.upperOnly ? '' : labInputText(ref.low), (ref.highExclusive ? '<' : ref.upperOnly ? '≤' : '') + labInputText(ref.high),
+          M.statusCopy(status, key), record.note || ''
         ]);
       });
     });
     const csv = '\uFEFF' + rows.map((row) => row.map(csvCell).join(',')).join('\r\n');
     downloadFile(`蝶迹-化验指标-${todayKey()}.csv`, csv, 'text/csv;charset=utf-8');
     showToast('化验指标已导出为 CSV。', 'success');
+  }
+
+  function replaceArchive(newState, message, undo = true) {
+    if (home) return;
+    if (!JK.data.saveState(newState)) {
+      showToast('浏览器未能保存，已取消替换，原有记录仍保留。', 'error', 6500);
+      return;
+    }
+    storageOK = true;
+    lastImport = undo ? state : null;
+    state = newState;
+    recordFilters = { query:'', onlyAbnormal:false };
+    trendState = { indicator:'TSH', days:365 };
+    closeAllModals();
+    goTo('overview');
+    showToast(message, 'success', 4800);
   }
 
   async function handleImportFile(input) {
@@ -2906,36 +3206,27 @@
       if (file.size > 5 * 1024 * 1024) throw new Error('备份文件超过 5 MB，无法导入。');
       const text = await file.text();
       let parsed;
-      try { parsed = JSON.parse(text); }
+      try { parsed = JSON.parse(text.replace(/^\uFEFF/,'')); }
       catch (error) { throw new Error('JSON 文件无法解析，请确认文件没有损坏。'); }
       const raw = parsed && parsed.data ? parsed.data : parsed;
       const validation = JK.data.validateImportedState(raw);
       if (!validation.ok) throw new Error(validation.message);
-      const normalized = JK.data.normalizeState(raw);
+      const normalized = validation.normalized;
       if (!normalized) throw new Error('备份数据无法读取。');
       const recordCount = normalized.records.length;
-      const rawRecordCount = Array.isArray(raw.records) ? raw.records.length : 0;
-      if (rawRecordCount > 0 && recordCount === 0) {
-        throw new Error('备份中的检查记录格式无法识别，未导入任何数据。');
+      for (const field of ['daily','medications','visits']) {
+        if (raw[field] != null && (!Array.isArray(raw[field]) || raw[field].length !== normalized[field].length)) {
+          throw new Error('个别用药、复查或每日记录无法完整读取。请检查备份，原有档案未改变。');
+        }
       }
       const confirmed = await confirmDialog({
         title: '导入并覆盖当前数据？',
-        eyebrow: '导入备份',
-        message: `备份中包含 ${recordCount} 条检查记录。导入会覆盖当前浏览器里的所有记录与档案。`,
-        detail: '建议先导出当前数据备份。导入完成后无法自动撤销。',
+        eyebrow: normalized.meta.demo ? '导入演示数据' : '导入备份',
+        message: `备份含 ${recordCount} 次检查、${normalized.medications.length} 段用药、${normalized.events.length} 条病史、${normalized.daily.length} 天状态、${normalized.visits.length} 次复查。导入后将替换当前档案。`,
+        detail: '建议先单独备份。刷新或关闭页面前，可在设置中撤回最近一次导入。',
         confirmLabel: '确认导入'
       });
-      if (!confirmed) return;
-      state = normalized;
-      recordFilters = { query: '', onlyAbnormal: false };
-      const writeOK = persist(true);
-      closeAllModals();
-      goTo('overview');
-      showToast(
-        writeOK ? `已导入 ${recordCount} 条检查记录。` : '数据已载入内存，但浏览器无法写入本地存储，请立即导出备份。',
-        writeOK ? 'success' : 'error',
-        writeOK ? 3600 : 8000
-      );
+      if (confirmed) replaceArchive(normalized, `已导入 ${recordCount} 条检查记录。本页关闭前可在设置中撤回。`);
     } catch (error) {
       showToast(error.message || '导入失败，请检查文件格式。', 'error', 6000);
     } finally {
@@ -2945,9 +3236,9 @@
 
   function buildSummaryText() {
     const profile = state.profile;
-    const latest = M.latestRecord(state);
+    const latest = M.latestCoreRecord(state);
     const age = M.age(profile);
-    const activeMeds = (state.medications || []).filter((med) => med.active !== false);
+    const activeMeds = M.currentMedications(state);
     const dailySummary = buildDailySummary();
     const lines = [];
     lines.push('甲亢随访 · 就诊沟通摘要');
@@ -2959,28 +3250,33 @@
     lines.push('【最近一次甲功】');
     if (latest) {
       lines.push(`${pageDateLabel(latest.date)}${latest.hospital ? ' · ' + latest.hospital : ''}`);
-      INDICATOR_ORDER.forEach((key) => {
+      PRIMARY_INDICATORS.forEach((key) => {
         if (!M.getEntry(latest, key)) return;
         const ref = M.getReference(latest, key);
-        lines.push(`${key}：${U.formatNumber(M.getValue(latest, key), key)} ${INDICATORS[key].unit}（参考 ${U.formatRange(ref.low, ref.high, key)}，${M.statusCopy(M.entryStatus(latest, key), key)}）`);
+        lines.push(`${key} ${U.formatEntry(M.getEntry(latest, key), key)} ${INDICATORS[key].unit}（参考 ${U.formatEntryRange(ref, key)}，${M.statusCopy(M.entryStatus(latest, key), key)}）`);
       });
     } else {
       lines.push('暂无记录');
     }
     lines.push('');
-    lines.push('【近期趋势】');
-    PRIMARY_INDICATORS.forEach((key) => {
-      const points = M.seriesFor(state, key, 365);
-      if (!points.length) return;
-      const first = points[0];
-      const last = points[points.length - 1];
-      lines.push(`${key}：${U.formatNumber(first.value, key)} → ${U.formatNumber(last.value, key)} ${INDICATORS[key].unit}（${points.length} 次记录，最近一次 ${M.statusCopy(last.status, key)}）`);
-    });
+    const extras = additionalLabLines();
+    if (extras.length) lines.push('【其他项目最近结果】', ...extras, '');
+    const recent = recentCoreLabs();
+    if (recent.length > 1) {
+      lines.push('【近期甲功记录】');
+      recent.forEach((record) => {
+        const results = PRIMARY_INDICATORS.filter((key) => M.getEntry(record, key)).map((key) => {
+          const entry = M.getEntry(record, key);
+          return `${key} ${U.formatEntry(entry, key)} ${entry.unit}（参考 ${U.formatEntryRange(entry, key)}，${M.statusCopy(M.entryStatus(record, key), key)}）`;
+        });
+        lines.push(`${record.date} ${record.hospital || ''} · ${results.join(' ｜ ')}`);
+      });
+    }
     lines.push('');
     lines.push('【当前用药】');
     if (activeMeds.length) {
       activeMeds.forEach((med) => {
-        lines.push(`${med.name}${med.brand ? '（' + med.brand + '）' : ''}：${med.amount || '剂量以医嘱为准'}，${(med.schedule || []).map((dose) => dose.time).join(' / ') || '时间未记录'}${med.instruction ? '，' + med.instruction : ''}`);
+        lines.push(`${med.name}${med.brand ? '（' + med.brand + '）' : ''}：${med.amount || '剂量以医嘱为准'}，${(med.schedule || []).map((dose) => dose.time || '每日一次，时间未定').join(' / ') || '未安排打卡'}${med.instruction ? '，' + med.instruction : ''}`);
       });
     } else {
       lines.push('暂无记录');
@@ -2989,12 +3285,13 @@
     lines.push('【近 30 天身体状态】');
     if (dailySummary.count) {
       lines.push(`静息心率均值：${dailySummary.avgHr || '—'}${dailySummary.avgHr ? ' bpm' : ''} ｜ 体重变化：${dailySummary.weightChange !== null ? (dailySummary.weightChange > 0 ? '+' : '') + dailySummary.weightChange.toFixed(1) + ' kg' : '—'} ｜ 打卡 ${dailySummary.count} 天`);
-      lines.push(`主要感受：${dailySummary.symptoms.length ? dailySummary.symptoms.join('、') : '无明显不适记录'}`);
+      lines.push(`主要感受：${dailySummary.symptoms.length ? dailySummary.symptoms.join('、') : '未记录具体症状'}`);
       if (dailySummary.flags.length) lines.push(`需要关注：${[...new Set(dailySummary.flags)].join('、')}`);
     } else {
       lines.push('近 30 天暂无状态记录');
     }
     lines.push('');
+    lines.push('【病程与复查】', ...journey.summaryLines(), '');
     lines.push('【想和医生讨论的问题】');
     lines.push(profile.summaryQuestions || '暂无填写');
     lines.push('');
@@ -3048,7 +3345,18 @@
 
   async function handleAction(action, trigger) {
     const id = trigger.getAttribute('data-id');
+    if (home && ['clear-all','load-demo','start-fresh','import-json','undo-import','reset-local'].includes(action)) return;
+    if (action.startsWith('journey-')) return journey.act(action, trigger);
     switch (action) {
+      case 'home-metric':
+        homeMetric = trigger.dataset.key;
+        renderRoute({ preserveScroll: true, silent: true, animateCharts: false });
+        appEl.querySelector('[data-action="home-metric"][aria-pressed="true"]')?.focus({preventScroll:true});
+        break;
+      case 'home-trend':
+        trendState = { indicator: trigger.dataset.key, days: 0 };
+        goTo('trends');
+        break;
       case 'new-lab': openLabModal(); break;
       case 'edit-record':
         closeAllModals();
@@ -3070,8 +3378,14 @@
         finishSave('检查记录已删除。', { preserveScroll: true });
         break;
       }
-      case 'new-daily': openDailyModal(); break;
+      case 'new-daily': openDailyModal(trigger.dataset.date || todayKey()); break;
+      case 'daily-history': openDailyHistory(); break;
+      case 'filter-knowledge': updateKnowledge(trigger.dataset.category); break;
+      case 'clear-knowledge': updateKnowledge('全部', true); break;
       case 'new-med': openMedicationModal(); break;
+      case 'new-med-history': openMedicationModal(null, 'history'); break;
+      case 'review-dose-day': reviewDoseDay(id); break;
+      case 'adjust-med': openMedicationModal(id, 'adjust'); break;
       case 'edit-med':
         closeAllModals();
         openMedicationModal(id);
@@ -3093,24 +3407,30 @@
       }
       case 'toggle-med-active': {
         const med = state.medications.find((item) => item.id === id);
-        if (!med) return;
+        if (!med || med.paused) return;
         if (med.active !== false) {
+          const today = todayKey();
+          const loggedToday = latestDoseLog(med) === today;
           const confirmed = await confirmDialog({
-            title: '标记为已停用？',
+            title: loggedToday ? '记录明天起停用？' : '记录今天起停用？',
             eyebrow: '修改用药状态',
-            message: `「${med.name}」将不再出现在今日服药清单里。历史记录会保留。`,
-            detail: '请确认这是医生的安排。应用不会替你判断何时停药。',
-            confirmLabel: '标记停用',
+            message: loggedToday
+              ? `「${med.name}」今天已有打卡记录。今天的清单与打卡将保留，明天起不再安排打卡。`
+              : `「${med.name}」将移至用药时间线，以前的打卡记录仍可查看。`,
+            detail: '仅用于登记医生已确认的安排。其他停用日期可在「编辑」中填写。',
+            confirmLabel: '确认登记',
             danger: false
           });
           if (!confirmed) return;
           med.active = false;
-          med.endDate = todayKey();
-          finishSave('已标记为停用，历史记录仍保留。');
-        } else {
+          med.endDate = loggedToday ? U.dateKey(U.addDays(today, 1)) : today;
+          finishSave('已记录停用日期。');
+        } else if (med.endDate === todayKey()) {
           med.active = true;
-          delete med.endDate;
-          finishSave('已恢复为在用药物。');
+          med.endDate = '';
+          finishSave('已撤销今天的停用记录。');
+        } else {
+          openMedicationModal(id, 'resume');
         }
         break;
       }
@@ -3118,10 +3438,17 @@
         const key = trigger.getAttribute('data-dose-key');
         if (!key) return;
         const date = todayKey();
+        if (!M.dosesForDate(state, date).some((dose) => dose.key === key)) {
+          renderRoute({ preserveScroll: true, silent: true });
+          showToast('计划或日期已变更，请核对后重新打卡。', 'warning');
+          return;
+        }
         if (!state.medLogs) state.medLogs = {};
         if (!state.medLogs[date]) state.medLogs[date] = {};
-        if (state.medLogs[date][key]) delete state.medLogs[date][key];
-        else state.medLogs[date][key] = { at: new Date().toISOString() };
+        if (state.medLogs[date][key]) {
+          delete state.medLogs[date][key];
+          if (!Object.keys(state.medLogs[date]).length) delete state.medLogs[date];
+        } else state.medLogs[date][key] = { at: new Date().toISOString() };
         finishInlineUpdate();
         break;
       }
@@ -3182,6 +3509,18 @@
         showToast('参考范围已恢复为示例默认值。', 'success');
         break;
       }
+      case 'reset-local':
+      case 'undo-import': {
+        const seed = action === 'reset-local';
+        if (seed ? !embeddedProfile : !lastImport) break;
+        const confirmed = await confirmDialog({
+          title: seed ? '恢复首次档案？' : '撤回最近一次导入？',
+          message: seed ? '这会恢复个人版文件内的初始档案。' : '这会恢复到上次导入前的全部记录。',
+          detail: '替换后将丢失当前页面里的新修改，请先导出完整备份。', confirmLabel:'确认恢复'
+        });
+        if (confirmed) replaceArchive(seed ? JK.data.normalizeState(JSON.parse(embeddedProfile.textContent)) : lastImport, '档案已恢复。', false);
+        break;
+      }
       case 'load-demo': {
         const confirmed = await confirmDialog({
           title: '载入演示数据？',
@@ -3192,6 +3531,7 @@
           danger: false
         });
         if (!confirmed) return;
+        lastImport = null;
         state = JK.data.buildDemoState();
         recordFilters = { query: '', onlyAbnormal: false };
         trendState = { indicator: 'TSH', days: 365 };
@@ -3205,11 +3545,12 @@
         const confirmed = await confirmDialog({
           title: '清空所有数据？',
           eyebrow: '不可撤销',
-          message: '个人档案、检查记录、每日状态、用药与复查安排都将从这台设备上删除。',
+          message: '将清空本浏览器中的档案、病史、检查、状态、用药和复查记录。' + (embeddedProfile ? '个人版 HTML 中的建档资料及已导出的备份不会删除。' : ''),
           detail: '包括可能存在的恢复副本。这个操作不能撤销，如需保留任何内容，请先取消并导出备份。',
           confirmLabel: '确认清空'
         });
         if (!confirmed) return;
+        lastImport = null;
         JK.data.clearRecovery();
         state = JK.data.createEmptyState({});
         recordFilters = { query: '', onlyAbnormal: false };
@@ -3217,7 +3558,11 @@
         const ok = persist(true);
         closeAllModals();
         goTo('overview');
-        showToast(ok ? '本机数据已清空。' : '界面已清空，但浏览器拒绝写入本地存储；请检查浏览器设置。', ok ? 'success' : 'error');
+        if (ok && pages) {
+          try { await pages.forgetBackup(); }
+          catch { showToast('已清空当前档案，但未能删除配对前副本，请核对浏览器存储。','warning',7000); break; }
+        }
+        showToast(ok ? '本机数据已清空。' : '界面已清空，但浏览器拒绝写入本地存储，请检查浏览器设置。', ok ? 'success' : 'error');
         break;
       }
       case 'start-fresh': openStartFreshModal(); break;
@@ -3326,6 +3671,10 @@
   document.addEventListener('submit', handleSubmit);
 
   document.addEventListener('input', (event) => {
+    if (event.target.id === 'wbSearch') {
+      updateKnowledge();
+      return;
+    }
     if (event.target.id === 'recordSearch') {
       recordFilters.query = event.target.value;
       updateRecordListUI();
@@ -3381,6 +3730,16 @@
     renderRoute();
   });
 
+  function updateDay() {
+    if (renderedDay && todayKey() !== renderedDay && !modalStack.length && !document.hidden &&
+        ['overview','medications','visits','summary'].includes(currentRoute)) {
+      renderRoute({preserveScroll:true,silent:true,animateCharts:false});
+    }
+  }
+  document.addEventListener('visibilitychange', updateDay);
+  window.addEventListener('focus', updateDay);
+  window.setInterval(updateDay, 60000);
+
   window.addEventListener('beforeprint', () => {
     // Charts are already rendered as SVG; printing needs no recalculation.
   });
@@ -3388,7 +3747,7 @@
   // Add-to-home-screen and offline capability are useful on phones and on a
   // deployed HTTPS site. Skipped silently for file:// and unsupported browsers.
   function registerServiceWorker() {
-    if (!('serviceWorker' in navigator) || window.location.protocol === 'file:') return;
+    if (embeddedProfile || !('serviceWorker' in navigator) || window.location.protocol === 'file:') return;
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('./sw.js').catch(() => {
         // Offline support is an enhancement; the app still works without it.
@@ -3401,7 +3760,23 @@
   /* ------------------------------------------------------------------------
      INITIALISE
      ------------------------------------------------------------------------ */
-  registerServiceWorker();
+  if (home || pages) {
+    (home || pages).bind({
+      read: () => state,
+      busy: () => modalStack.length > 0 || !!appEl.querySelector('form[data-unsaved]') || !!document.querySelector('dialog[open]'),
+      receive: snapshot => {
+        state = snapshot;
+        storageOK = true;
+        renderRoute({silent:true,preserveScroll:true,animateCharts:false});
+      },
+      backup: exportJSON
+    });
+    appEl.addEventListener('input',e=>{
+      const form=e.target.closest('#profileForm,#rangesForm');
+      if (form) form.dataset.unsaved = 'true';
+    });
+  }
+  if (!JK.home) registerServiceWorker();
   if (!window.location.hash) {
     try { window.history.replaceState(null, '', '#/overview'); }
     catch (error) { window.location.hash = '#/overview'; }

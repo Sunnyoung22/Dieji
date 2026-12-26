@@ -8,13 +8,17 @@
 
   window.JK = window.JK || {};
 
-  const APP_VERSION = 1;
-  const STORAGE_KEY = 'jkc_app_v1';
+  const APP_VERSION = '2.0.0';
+  const STORAGE_KEY = typeof document !== 'undefined' && document.getElementById('local-profile')
+    ? 'dieji_personal_v2' : 'jkc_app_v1';
   const DAY_MS = 86400000;
 
   /* ------------------------------------------------------------------------
      Clinical display configuration
-     Ranges are editable defaults only. Every lab record stores its own range.
+     Ranges are adult Elecsys-style example intervals, not universal normal
+     values. Assays and hospitals differ; every lab record stores its own range.
+     TT4/TT3 are total-hormone measurements and cannot be compared directly with
+     FT4/FT3. Antibody "high" values are assay cutoffs, not universal limits.
      ------------------------------------------------------------------------ */
   const INDICATORS = {
     TSH: {
@@ -39,13 +43,13 @@
       key: 'TT4', name: '总甲状腺素', short: 'TT4', unit: 'nmol/L',
       low: 66, high: 181, decimals: 1, group: 'thyroid', primary: false,
       color: '#9a815c',
-      description: '血液中与蛋白结合及游离的甲状腺素总量，可能受妊娠、肝病或药物影响。'
+      description: '血液中与蛋白结合及游离的甲状腺素总量，可能受妊娠、肝病或药物影响。它是总量指标，数值通常明显高于游离甲状腺素（FT4），两者不能直接比较。'
     },
     TT3: {
       key: 'TT3', name: '总三碘甲状腺原氨酸', short: 'TT3', unit: 'nmol/L',
       low: 1.3, high: 3.1, decimals: 2, group: 'thyroid', primary: false,
       color: '#887650',
-      description: '血液中总的三碘甲状腺原氨酸含量，不同实验室的单位与参考范围差异较大。'
+      description: '血液中总的三碘甲状腺原氨酸含量，不同实验室的单位与参考范围差异较大。它也不是游离 T3（FT3），两者不能直接比较。'
     },
     TRAb: {
       key: 'TRAb', name: '促甲状腺激素受体抗体', short: 'TRAb', unit: 'IU/L',
@@ -111,13 +115,16 @@
   ];
 
   const FLAGS = [
-    { key: 'fever', name: '发热 ≥ 38.3℃', hint: '抗甲状腺药物期间出现发热需要及时联系医生' },
-    { key: 'sore_throat', name: '明显咽痛 / 口腔溃疡', hint: '可能需要尽快检查血常规' },
-    { key: 'jaundice', name: '皮肤或眼白发黄', hint: '可能提示肝损伤信号，需要就医评估' },
-    { key: 'rash', name: '广泛皮疹 / 明显瘙痒', hint: '需要让医生判断是否与药物相关' }
+    { key: 'fever', name: '发热', hint: '服抗甲状腺药期间即使没有咽痛也要立即处理' },
+    { key: 'sore_throat', name: '咽痛或口腔溃疡', hint: '服抗甲状腺药期间即使没有发热也要立即处理' },
+    { key: 'jaundice', name: '皮肤或眼白发黄', hint: '立即就医检查肝功能' },
+    { key: 'rash', name: '广泛皮疹或明显瘙痒', hint: '尽快就医，唇舌或咽喉突发肿胀请拨 120' },
+    { key: 'dark_urine', name: '尿色明显加深', hint: '服抗甲状腺药期间需立即就医排查肝损伤' },
+    { key: 'vision', name: '视力下降或视野缺损', hint: '立即到眼科急诊评估' }
   ];
 
   const FEELINGS = [
+    { key: 'unrated', name: '未评估' },
     { key: 'good', name: '很好' },
     { key: 'okay', name: '还好' },
     { key: 'low', name: '不太舒服' }
@@ -213,7 +220,8 @@
     if (num !== 0 && Math.abs(num) < 0.1) {
       digits = Math.max(digits, Math.ceil(-Math.log10(Math.abs(num))));
     }
-    return num.toFixed(Math.min(6, digits));
+    if (num !== 0 && Math.abs(num) < 1e-6) return num.toFixed(12).replace(/0+$/, '');
+    return num.toFixed(Math.min(12, digits));
   }
 
   function formatRange(low, high, key) {
@@ -225,6 +233,62 @@
     if (high === null || high === undefined) return `> ${formatNumber(low, key)}`;
     if (cfg.antibody && Number(low) === 0) return `< ${formatNumber(high, key)}`;
     return `${formatNumber(low, key)} – ${formatNumber(high, key)}`;
+  }
+
+  // A bound is an observation interval, never an exact reading. Keep it
+  // separate from the number so old backups and plotting coordinates work.
+  function parseLabValue(raw, explicitOp) {
+    if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+    if (typeof raw === 'string' && raw.length > 64) return null;
+    if (explicitOp != null && !['', '<', '>'].includes(explicitOp)) return null;
+    const s = String(raw).normalize('NFKC').trim().replace('。', '.');
+    const match = s.match(/^([<>]?)\s*(\d+(?:\.\d*)?|\.\d+)$/);
+    if (!match && typeof raw !== 'number') return null;
+    const typedOp = match ? match[1] : '';
+    if (typedOp && explicitOp && typedOp !== explicitOp) return null;
+    const op = typedOp || explicitOp || '';
+    const value = Number(match ? match[2] : raw);
+    if (!Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER || (op === '<' && !value)) return null;
+    if (match && (match[2].split('.')[1] || '').length > 12) return null;
+    if (value > 0 && (value < 1e-12 || value !== Number(value.toFixed(12)))) return null;
+    // Reject string precision that Number would silently truncate.
+    if (match && match[2].replace('.', '').replace(/^0+|0+$/g, '').length > 15) return null;
+    return { value, op };
+  }
+
+  function referenceNumber(raw) {
+    const reading = parseLabValue(raw);
+    return reading && !reading.op ? reading.value : null;
+  }
+
+  function labNumber(value, key) {
+    if (value == null || !Number.isFinite(Number(value))) return '—';
+    const v = Number(value);
+    const precision = (String(v).split('.')[1] || '').length;
+    if (Math.abs(v) > 0 && Math.abs(v) < 1e-6) return v.toFixed(12).replace(/0+$/, '');
+    return precision > 6 ? String(v) : formatNumber(v, key);
+  }
+
+  function formatEntry(entry, key) {
+    if (!entry || entry.value == null) return '—';
+    const prefix = ['<', '>'].includes(entry.op) ? entry.op : '';
+    return prefix + labNumber(entry.value, key);
+  }
+
+  function referenceOptions(entry, key) {
+    // In v1, the UI displayed antibody ranges starting at zero as "< high".
+    // An explicit false in a newer record preserves a printed inclusive 0–high.
+    const legacy = !!INDICATORS[key]?.antibody && Number(entry.low) === 0;
+    const upperOnly = entry.upperOnly ?? (entry.highExclusive === false ? false : legacy);
+    return { upperOnly, highExclusive: entry.highExclusive ?? upperOnly };
+  }
+
+  function formatEntryRange(entry, key) {
+    if (!entry || entry.high == null) return '未设置';
+    const { upperOnly, highExclusive } = referenceOptions(entry, key);
+    const high = labNumber(entry.high, key);
+    if (upperOnly) return (highExclusive ? '< ' : '≤ ') + high;
+    return labNumber(entry.low, key) + ' – ' + (highExclusive ? '< ' : '') + high;
   }
 
   function uid(prefix) {
@@ -256,6 +320,7 @@
       }, profile || {}),
       settings: { ranges: defaultRanges() },
       records: [],
+      events: [],
       daily: [],
       medications: [],
       medLogs: {},
@@ -263,7 +328,7 @@
     };
   }
 
-  const RECOVERY_KEY = 'jkc_app_v1_recovery';
+  const RECOVERY_KEY = STORAGE_KEY + '_recovery';
   let loadStateIssue = null;
 
   function isPlainObject(value) {
@@ -310,8 +375,8 @@
     INDICATOR_ORDER.forEach((key) => {
       const raw = rawRanges[key];
       if (!isPlainObject(raw)) return;
-      const low = cleanNumber(raw.low);
-      const high = cleanNumber(raw.high);
+      const low = referenceNumber(raw.low);
+      const high = referenceNumber(raw.high);
       if (low !== null && high !== null && low >= 0 && high > low) ranges[key] = { low, high };
     });
     return ranges;
@@ -323,18 +388,48 @@
     INDICATOR_ORDER.forEach((key) => {
       const raw = rawPanel[key];
       if (!isPlainObject(raw)) return;
-      const value = cleanNumber(raw.value);
-      if (value === null || value < 0) return;
+      const reading = parseLabValue(raw.value, raw.op);
+      if (!reading || !validLabUnit(raw.unit, key)) return;
+      if (raw.upperOnly != null && typeof raw.upperOnly !== 'boolean') return;
+      if (raw.highExclusive != null && typeof raw.highExclusive !== 'boolean') return;
       const fallback = ranges[key] || INDICATORS[key];
-      let low = cleanNumber(raw.low);
-      let high = cleanNumber(raw.high);
+      let low = raw.upperOnly && raw.low == null ? 0 : referenceNumber(raw.low);
+      let high = referenceNumber(raw.high);
       if (low === null || high === null || low < 0 || high <= low) {
         low = fallback.low;
         high = fallback.high;
       }
-      panel[key] = { value, low, high, unit: INDICATORS[key].unit };
+      const options = referenceOptions({ ...raw, low }, key);
+      if (options.upperOnly && low !== 0) return;
+      panel[key] = { ...reading, low, high, unit: INDICATORS[key].unit, ...options };
     });
     return panel;
+  }
+
+  function validLabUnit(unit, key) {
+    if (unit == null || unit === '') return true; // Legacy v1 entries may have no unit.
+    if (typeof unit !== 'string') return false;
+    const compact = (text) => text.trim().replace(/\s+/g, '').replace(/ml$/i, 'mL').replace(/\/l$/, '/L');
+    return compact(unit) === compact(INDICATORS[key].unit);
+  }
+
+  function sanitizeEvents(rawEvents) {
+    if (!Array.isArray(rawEvents)) return [];
+    const seen = new Set();
+    return rawEvents.flatMap((raw) => {
+      if (!isPlainObject(raw)) return [];
+      const date = cleanDate(raw.date);
+      const title = cleanText(raw.title, 80);
+      if (!date || !title) return [];
+      return [{
+        id: uniqueId(raw.id, 'event', seen),
+        date,
+        type: cleanText(raw.type, 30),
+        title,
+        note: cleanText(raw.note, 1500),
+        hospital: cleanText(raw.hospital, 80)
+      }];
+    });
   }
 
   function sanitizeProfile(rawProfile) {
@@ -355,7 +450,7 @@
     };
   }
 
-  function sanitizeRecords(rawRecords, ranges) {
+  function sanitizeRecords(rawRecords, ranges, legacy = false) {
     const records = [];
     const seen = new Set();
     if (!Array.isArray(rawRecords)) return records;
@@ -370,7 +465,8 @@
         date,
         hospital: cleanText(raw.hospital, 60),
         doctor: cleanText(raw.doctor, 40),
-        fasting: raw.fasting === true,
+        // v1 only offered a "confirmed fasting" checkbox. Unchecked was inconclusive.
+        fasting: raw.fasting === true ? true : !legacy && raw.fasting === false ? false : null,
         panel,
         note: cleanText(raw.note, 500),
         createdAt: cleanTimestamp(raw.createdAt, date)
@@ -389,7 +485,7 @@
       const symptoms = {};
       SYMPTOMS.forEach((symptom) => {
         const level = cleanNumber(raw.symptoms && raw.symptoms[symptom.key]);
-        symptoms[symptom.key] = level === null ? 0 : clamp(Math.round(level), 0, 3);
+        if (level !== null) symptoms[symptom.key] = clamp(Math.round(level), 0, 3);
       });
       const heartRate = cleanNumber(raw.heartRate);
       const weight = cleanNumber(raw.weight);
@@ -397,7 +493,7 @@
       const flags = Array.isArray(raw.flags)
         ? [...new Set(raw.flags.filter((flag) => FLAGS.some((item) => item.key === flag)))]
         : [];
-      const feeling = FEELINGS.some((item) => item.key === raw.feeling) ? raw.feeling : 'okay';
+      const feeling = FEELINGS.some((item) => item.key === raw.feeling) ? raw.feeling : 'unrated';
       const entry = {
         id: cleanText(raw.id, 80) || uid('daily'),
         date,
@@ -426,11 +522,14 @@
       if (!name) return;
       const seenTimes = new Set();
       const schedule = [];
-      if (Array.isArray(raw.schedule)) {
+      const paused = raw.paused === true;
+      if (!paused && Array.isArray(raw.schedule)) {
         raw.schedule.forEach((dose) => {
           if (!isPlainObject(dose)) return;
+          // [] is history only. A single explicit blank time means one untimed daily check-in.
+          const untimed = raw.schedule.length === 1 && dose.time === '';
           const time = cleanText(dose.time, 5);
-          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time) || seenTimes.has(time)) return;
+          if ((!untimed && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) || seenTimes.has(time)) return;
           seenTimes.add(time);
           schedule.push({
             time,
@@ -452,7 +551,8 @@
         instruction: cleanText(raw.instruction, 100),
         startDate,
         endDate,
-        active: raw.active !== false,
+        active: !paused && raw.active !== false,
+        paused,
         note: cleanText(raw.note, 300)
       });
     });
@@ -515,9 +615,7 @@
 
   function normalizeState(raw) {
     if (!isPlainObject(raw)) return null;
-    const fallback = createEmptyState();
     const ranges = sanitizeRanges(raw.settings && raw.settings.ranges);
-    const now = new Date().toISOString();
     return {
       version: APP_VERSION,
       meta: {
@@ -527,7 +625,8 @@
       },
       profile: sanitizeProfile(raw.profile),
       settings: { ranges },
-      records: sanitizeRecords(raw.records, ranges),
+      records: sanitizeRecords(raw.records, ranges, /^1(?:\.|$)/.test(String(raw.version || ''))),
+      events: sanitizeEvents(raw.events),
       daily: sanitizeDaily(raw.daily),
       medications: sanitizeMedications(raw.medications),
       medLogs: sanitizeMedLogs(raw.medLogs),
@@ -547,9 +646,9 @@
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw);
-      const normalized = normalizeState(parsed);
-      if (!normalized) throw new Error('无法识别的数据结构');
-      return normalized;
+      const validation = validateImportedState(parsed);
+      if (!validation.ok) throw new Error(validation.message);
+      return validation.normalized;
     } catch (error) {
       let recoverySaved = false;
       try {
@@ -584,6 +683,13 @@
 
   function saveState(state) {
     try {
+      // A still-open, unpaired tab must never replace another tab's paired snapshot.
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (saved && saved.includes('"familySync"')) {
+        let current;
+        try { current = JSON.parse(saved); } catch {}
+        if (current?.familySync) return false;
+      }
       state.meta = state.meta || {};
       state.meta.updatedAt = new Date().toISOString();
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -817,6 +923,7 @@
       },
       settings: { ranges },
       records,
+      events: [],
       daily,
       medications,
       medLogs,
@@ -837,6 +944,12 @@
 
   function latestRecord(state) {
     return sortedRecords(state, false)[0] || null;
+  }
+
+  function latestCoreRecord(state) {
+    return sortedRecords(state, false).find((record) =>
+      PRIMARY_INDICATORS.some((key) => getEntry(record, key))
+    ) || null;
   }
 
   function previousRecord(state, record) {
@@ -860,23 +973,51 @@
     const cfg = INDICATORS[key] || {};
     if (!entry) return { low: cfg.low, high: cfg.high };
     return {
+      ...referenceOptions(entry, key),
       low: Number.isFinite(Number(entry.low)) ? Number(entry.low) : cfg.low,
       high: Number.isFinite(Number(entry.high)) ? Number(entry.high) : cfg.high
     };
   }
 
-  function getStatus(value, low, high) {
+  function getStatus(value, low, high, options = {}) {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
     const v = Number(value);
-    if (Number.isFinite(Number(low)) && v < Number(low)) return 'low';
-    if (Number.isFinite(Number(high)) && v > Number(high)) return 'high';
+    const lo = options.upperOnly ? 0 : Number(low);
+    const hi = Number(high);
+    if (options.op === '<') {
+      if (v <= lo) return 'low';
+      if (lo === 0 && v <= hi) return 'in-range';
+      return 'unknown';
+    }
+    if (options.op === '>') return v >= hi ? 'high' : 'unknown';
+    if (v < lo) return 'low';
+    if (v > hi || (options.highExclusive && v === hi)) return 'high';
     return 'in-range';
   }
 
   function entryStatus(record, key) {
     const value = getValue(record, key);
     const ref = getReference(record, key);
-    return getStatus(value, ref.low, ref.high);
+    return getStatus(value, ref.low, ref.high, { ...ref, op: getEntry(record, key)?.op });
+  }
+
+  function sameReference(a, b, key) {
+    if (!a || !b || a.low !== b.low || a.high !== b.high) return false;
+    const ra = referenceOptions(a, key);
+    const rb = referenceOptions(b, key);
+    return ra.highExclusive === rb.highExclusive && ra.upperOnly === rb.upperOnly
+      && (a.unit || INDICATORS[key]?.unit) === (b.unit || INDICATORS[key]?.unit);
+  }
+
+  function compareEntries(current, previous, key) {
+    if (!current || !previous) return null;
+    const a = current.panel ? getEntry(current, key) : current;
+    const b = previous.panel ? getEntry(previous, key) : previous;
+    if (!a || !b || a.op || b.op || !sameReference(a, b, key)) return null;
+    if (current.date && previous.date && current.date === previous.date) return null;
+    if (current.hospital && previous.hospital && current.hospital !== previous.hospital) return null;
+    if (!Number.isFinite(a.value) || !Number.isFinite(b.value)) return null;
+    return Number((a.value - b.value).toPrecision(12));
   }
 
   function statusCopy(status, indicatorKey) {
@@ -884,6 +1025,7 @@
     if (status === 'high') return cfg.antibody ? '高于参考' : '偏高';
     if (status === 'low') return '偏低';
     if (status === 'in-range') return '参考内';
+    if (status === 'unknown') return '待核对';
     return '未填';
   }
 
@@ -902,10 +1044,13 @@
       .filter((r) => getValue(r, key) !== null && (!cutoff || r.date >= cutoff))
       .map((r) => ({
         date: r.date,
+        hospital: r.hospital,
+        key,
+        op: getEntry(r, key).op || '',
+        unit: INDICATORS[key].unit,
         value: getValue(r, key),
         recordId: r.id,
-        low: getReference(r, key).low,
-        high: getReference(r, key).high,
+        ...getReference(r, key),
         status: entryStatus(r, key)
       }));
   }
@@ -936,6 +1081,7 @@
    * - was stopped later than that date (so historical adherence remains valid).
    */
   function medicationAppliesOn(med, key) {
+    if (med.paused) return false;
     if (med.startDate && key < med.startDate) return false;
     if (med.active === false) {
       if (!med.endDate) return false;
@@ -944,9 +1090,15 @@
     return true;
   }
 
+  // A scheduled change closes the former plan at the start of endDate.
+  // The old plan still applies on earlier dates, even with active=false.
+  function currentMedications(state, key = todayKey()) {
+    return (state.medications || []).filter((med) => medicationAppliesOn(med, key));
+  }
+
   function dosesForDate(state, key) {
     const doses = [];
-    (state.medications || []).filter((med) => medicationAppliesOn(med, key) && Array.isArray(med.schedule) && med.schedule.length > 0).forEach((med) => {
+    currentMedications(state, key).filter((med) => Array.isArray(med.schedule)).forEach((med) => {
       med.schedule.forEach((dose) => {
         const logKey = `${med.id}|${dose.time}`;
         const logged = Boolean(state.medLogs && state.medLogs[key] && state.medLogs[key][logKey]);
@@ -968,6 +1120,8 @@
   function isDoseDue(dose, key) {
     if (key < todayKey()) return true;
     if (key > todayKey()) return false;
+    if (dose.taken) return true;
+    if (!dose.time) return false;
     const now = new Date();
     const currentMinutes = now.getHours() * 60 + now.getMinutes();
     const [hours, minutes] = String(dose.time || '').split(':').map(Number);
@@ -1051,23 +1205,26 @@
   }
 
   function corePanelSummary(record) {
-    if (!record) return { total: 0, inRange: 0, out: 0 };
     let total = 0;
     let inRange = 0;
+    let uncertain = 0;
     PRIMARY_INDICATORS.forEach((key) => {
       if (!getEntry(record, key)) return;
       total += 1;
-      if (entryStatus(record, key) === 'in-range') inRange += 1;
+      const status = entryStatus(record, key);
+      if (status === 'in-range') inRange += 1;
+      if (status === 'unknown') uncertain += 1;
     });
-    return { total, inRange, out: total - inRange };
+    return { total, inRange, uncertain, out: total - inRange - uncertain };
   }
 
   function recentFlags(state, days) {
     const span = days || 14;
-    const cutoff = dateKey(addDays(todayKey(), -span));
+    const today = todayKey();
+    const cutoff = dateKey(addDays(today, 1 - span));
     const found = [];
     (state.daily || []).forEach((entry) => {
-      if (entry.date < cutoff) return;
+      if (entry.date < cutoff || entry.date > today) return;
       (entry.flags || []).forEach((flagKey) => {
         const flag = FLAGS.find((f) => f.key === flagKey);
         if (flag) found.push({ key: flag.key, name: flag.name, date: entry.date, hint: flag.hint });
@@ -1082,7 +1239,7 @@
    */
   function buildSignals(state, limit) {
     const signals = [];
-    const latest = latestRecord(state);
+    const latest = latestCoreRecord(state) || latestRecord(state);
     const today = todayKey();
 
     // Safety flags from daily logs.
@@ -1092,7 +1249,12 @@
       signals.push({
         tone: 'danger', kind: 'safety-flag',
         title: '近期记录到需要尽快关注的情况',
-        text: `你记录过「${unique.map((f) => f.name).join('、')}」。如正在服用抗甲状腺药物，请尽快联系医生或前往急诊，并告知用药情况；是否调整用药请遵医嘱。`,
+        text: `近 14 天记录过「${unique.map((f) => f.name).join('、')}」。` +
+          (unique.some((f) => ['fever', 'sore_throat'].includes(f.key))
+            ? '服抗甲状腺药时若出现发热、咽痛或口腔溃疡，暂停该药并立即就医查血常规及中性粒细胞，医生确认后再恢复。'
+            : '') +
+          (unique.some((f) => ['jaundice', 'dark_urine', 'rash'].includes(f.key)) ? '黄疸、尿色明显加深或广泛皮疹需立即就医。' : '') +
+          (unique.some((f) => f.key === 'vision') ? '视力下降或视野缺损需立即到眼科急诊。' : ''),
         action: '了解安全信号', route: 'learn'
       });
     }
@@ -1107,25 +1269,27 @@
       if (age === null || age > 120) return;
       recentSafety[key] = {
         record,
+        entry: getEntry(record, key),
         value: getValue(record, key),
         reference: getReference(record, key)
       };
     });
     const lowBloodKeys = ['WBC', 'ANC'].filter((key) => {
       const item = recentSafety[key];
-      return item && item.value !== null && item.value < item.reference.low;
+      return item && entryStatus(item.record, key) === 'low';
     });
     const highLiverKeys = ['ALT', 'AST'].filter((key) => {
       const item = recentSafety[key];
-      return item && item.value !== null && item.value > item.reference.high * 3;
+      return item && item.entry.op !== '<' && (item.value > item.reference.high * 3
+        || (item.entry.op === '>' && item.value === item.reference.high * 3));
     });
     if (lowBloodKeys.length || highLiverKeys.length) {
       const parts = [];
       if (lowBloodKeys.length) {
-        parts.push(`血常规：${lowBloodKeys.map((key) => `${key} ${formatNumber(recentSafety[key].value, key)} ${INDICATORS[key].unit}（${formatMonthDay(recentSafety[key].record.date)}）`).join('、')} 低于参考范围`);
+        parts.push(`血常规：${lowBloodKeys.map((key) => `${key} ${formatEntry(recentSafety[key].entry, key)} ${INDICATORS[key].unit}（${formatMonthDay(recentSafety[key].record.date)}）`).join('、')} 低于参考范围`);
       }
       if (highLiverKeys.length) {
-        parts.push(`肝酶：${highLiverKeys.map((key) => `${key} ${formatNumber(recentSafety[key].value, key)} ${INDICATORS[key].unit}（${formatMonthDay(recentSafety[key].record.date)}）`).join('、')} 明显高于参考上限`);
+        parts.push(`肝酶：${highLiverKeys.map((key) => `${key} ${formatEntry(recentSafety[key].entry, key)} ${INDICATORS[key].unit}（${formatMonthDay(recentSafety[key].record.date)}）`).join('、')} 明显高于参考上限`);
       }
       signals.push({
         tone: 'danger', kind: 'safety-lab',
@@ -1134,7 +1298,7 @@
         action: '查看检查记录', route: 'records'
       });
     } else {
-      const onATD = (state.medications || []).some((med) => med.active !== false && med.category === '抗甲状腺药');
+      const onATD = currentMedications(state).some((med) => med.category === '抗甲状腺药');
       const hasRecentSafety = Object.keys(recentSafety).length > 0;
       if (onATD && !hasRecentSafety) {
         signals.push({
@@ -1174,10 +1338,18 @@
     if (latest) {
       const summary = corePanelSummary(latest);
       if (summary.total) {
-        if (summary.out === 0) {
+        if (summary.out === 0 && summary.uncertain) {
+          signals.push({
+            tone: 'info', kind: 'panel',
+            title: '有 ' + summary.uncertain + ' 项甲功结果仅给出了检出限',
+            text: '仅凭不等号无法判断这些结果是否在参考范围内，请核对原始化验单或咨询检验科。',
+            action: '查看检查记录', route: 'records'
+          });
+        } else if (summary.out === 0) {
           signals.push({
             tone: 'good', kind: 'panel',
-            title: '最近一次甲功三项都在参考范围内',
+            title: summary.total === 3 ? '最近一次甲功三项都在参考范围内'
+              : '最近一次记录的 ' + summary.total + ' 项核心指标在参考范围内',
             text: '这是基于化验单参考范围的数值观察，不等同于治疗目标已经达成。请按医生安排的节奏复查，不要自行调整药物。',
             action: '查看趋势', route: 'trends'
           });
@@ -1201,8 +1373,10 @@
     const tshSeries = seriesFor(state, 'TSH', 0);
     if (tshSeries.length >= 3) {
       const lastThree = tshSeries.slice(-3);
-      const asc = lastThree[0].value < lastThree[1].value && lastThree[1].value < lastThree[2].value;
-      const desc = lastThree[0].value > lastThree[1].value && lastThree[1].value > lastThree[2].value;
+      const firstDiff = compareEntries(lastThree[1], lastThree[0], 'TSH');
+      const secondDiff = compareEntries(lastThree[2], lastThree[1], 'TSH');
+      const asc = firstDiff > 0 && secondDiff > 0;
+      const desc = firstDiff < 0 && secondDiff < 0;
       if (asc) {
         signals.push({
           tone: 'info', kind: 'tsh-trend',
@@ -1273,10 +1447,35 @@
     }
     const normalized = normalizeState(raw);
     if (!normalized) return { ok: false, message: '备份数据无法读取。' };
-    if (raw.records.length > 0 && normalized.records.length === 0) {
-      return { ok: false, message: '备份中的检查记录格式无法识别，未导入任何数据。' };
+    if (raw.events != null && (!Array.isArray(raw.events) || raw.events.length !== normalized.events.length)) {
+      return { ok: false, message: '病程记录格式不完整，请核对标题与日期。' };
     }
-    return { ok: true };
+    // Never silently convert an unfamiliar unit to the configured unit, drop
+    // individual measurements, or silently replace a supplied invalid range.
+    for (let i = 0; i < raw.records.length; i += 1) {
+      const source = raw.records[i];
+      const label = '第 ' + (i + 1) + ' 条检查';
+      if (!isPlainObject(source) || !isValidDateKey(source.date) || !isPlainObject(source.panel)
+          || !Object.keys(source.panel).length) {
+        return { ok: false, message: label + '的日期或结果无效。' };
+      }
+      for (const [key, entry] of Object.entries(source.panel)) {
+        if (!INDICATOR_ORDER.includes(key) || !isPlainObject(entry)) {
+          return { ok: false, message: label + '包含无法识别的指标。' };
+        }
+        if (!validLabUnit(entry.unit, key)) {
+          return { ok: false, message: label + '的 ' + key + ' 单位不匹配，需核对为 ' + INDICATORS[key].unit + ' 后再导入。' };
+        }
+        const supplied = entry.low != null || entry.high != null;
+        const lo = entry.upperOnly && entry.low == null ? 0 : referenceNumber(entry.low);
+        const hi = referenceNumber(entry.high);
+        if (!normalized.records[i]?.panel[key] ||
+            (supplied && (lo === null || hi === null || lo < 0 || hi <= lo))) {
+          return { ok: false, message: label + '的 ' + key + ' 结果、检出限或参考范围无效。' };
+        }
+      }
+    }
+    return { ok: true, normalized };
   }
 
   JK.const = {
@@ -1288,7 +1487,7 @@
   JK.utils = {
     pad, dateKey, todayKey, fromDateKey, isValidDateKey, addDays, daysBetween,
     formatDate, formatMonthDay, weekdayCN, englishMonth,
-    formatNumber, formatRange, uid, clamp, estimateBytes
+    formatNumber, formatRange, formatEntry, formatEntryRange, parseLabValue, uid, clamp, estimateBytes
   };
 
   JK.data = {
@@ -1297,9 +1496,10 @@
   };
 
   JK.model = {
-    sortedRecords, latestRecord, previousRecord, getEntry, getValue, getReference,
+    sortedRecords, latestRecord, latestCoreRecord, previousRecord, getEntry, getValue, getReference,
+    sameReference, compareEntries, referenceOptions,
     getStatus, entryStatus, statusCopy, statusTone, seriesFor, recordsWithIndicator,
-    latestDaily, dailySeries, dosesForDate, adherence, medLogSeries, upcomingVisit,
+    latestDaily, dailySeries, currentMedications, dosesForDate, adherence, medLogSeries, upcomingVisit,
     upcomingVisits, pastVisits, age, corePanelSummary, recentFlags, buildSignals
   };
 })();
